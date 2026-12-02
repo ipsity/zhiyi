@@ -8,6 +8,7 @@ import queue
 import threading
 import traceback
 from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from functools import partial
 from logging.handlers import QueueHandler
 from pathlib import Path
@@ -432,7 +433,7 @@ async def _translate_in_subprocess(
                 # This will break out of the loop
                 break
             yield event.args[0]
-    except asyncio.CancelledError:
+    except (asyncio.CancelledError, GeneratorExit):
         cancel_flag = True
         logger.info("Process Translation cancelled")
         raise
@@ -488,13 +489,13 @@ async def _translate_in_subprocess(
             logger.warning("Recv thread did not finish in time")
 
         # 等待日志线程，使用超时防止卡住
+        logger_queue.put(None)
         log_t.join(timeout=1)
         if log_t.is_alive():
             logger.warning("Log thread did not finish in time")
 
         # 尝试关闭日志队列
         try:
-            logger_queue.put(None)
             logger_queue.close()
         except Exception as e:
             logger.debug(f"Failed to close logger_queue: {e}")
@@ -573,12 +574,6 @@ def create_babeldoc_config(settings: SettingsModel, file: Path) -> BabelDOCConfi
         watermark_output_mode, BabelDOCWatermarkMode.Watermarked
     )
 
-    table_model = None
-    if settings.pdf.translate_table_text:
-        from babeldoc.docvision.table_detection.rapidocr import RapidOCRModel
-
-        table_model = RapidOCRModel()
-
     babeldoc_config = BabelDOCConfig(
         input_file=file,
         font=None,
@@ -608,7 +603,6 @@ def create_babeldoc_config(settings: SettingsModel, file: Path) -> BabelDOCConfi
         # 添加分割策略
         split_strategy=split_strategy,
         # 添加表格模型，仅在需要翻译表格时
-        table_model=table_model,
         skip_scanned_detection=settings.pdf.skip_scanned_detection,
         ocr_workaround=settings.pdf.ocr_workaround,
         custom_system_prompt=settings.translation.custom_system_prompt,
@@ -659,12 +653,13 @@ async def do_translate_async_stream(
         logger.info("translate in subprocess")
 
     try:
-        async for event in translate_func():
-            yield event
-            if settings.basic.debug:
-                logger.debug(event)
-            if event["type"] == "finish":
-                break
+        async with aclosing(translate_func()) as stream:
+            async for event in stream:
+                yield event
+                if settings.basic.debug:
+                    logger.debug(event)
+                if event["type"] == "finish":
+                    break
     except TranslationError as e:
         # Log and re-raise structured errors
         logger.error(f"Translation error: {e}")

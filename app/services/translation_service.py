@@ -1,0 +1,102 @@
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import aclosing
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from app.services.settings_service import ApiSettings
+from openai import APIConnectionError
+from openai import APIStatusError
+from openai import APITimeoutError
+from openai import AsyncOpenAI
+from pdf2zh_next.config.model import SettingsModel
+from pdf2zh_next.config.model import TranslationSettings
+from pdf2zh_next.config.translate_engine_model import OpenAICompatibleSettings
+from pdf2zh_next.high_level import do_translate_async_stream
+
+
+class TranslationService:
+    def validate_api_settings(self, api: ApiSettings) -> OpenAICompatibleSettings:
+        if not api.base_url.strip() or not api.api_key.strip() or not api.model.strip():
+            raise ValueError("请填写 Base URL、API Key 和模型名称。")
+        url = urlsplit(api.base_url.strip())
+        if url.scheme not in ("http", "https") or not url.hostname:
+            raise ValueError("请输入有效的 HTTP 或 HTTPS Base URL。")
+        settings = OpenAICompatibleSettings(
+            openai_compatible_base_url=api.base_url,
+            openai_compatible_api_key=api.api_key,
+            openai_compatible_model=api.model,
+        )
+        settings.validate_settings()
+        return settings
+
+    async def test_connection(self, api: ApiSettings) -> str:
+        settings = self.validate_api_settings(api)
+        try:
+            async with AsyncOpenAI(
+                api_key=settings.openai_compatible_api_key,
+                base_url=settings.openai_compatible_base_url,
+                timeout=15,
+                max_retries=0,
+            ) as client:
+                response = await client.chat.completions.create(
+                    model=settings.openai_compatible_model,
+                    messages=[{"role": "user", "content": "Reply with exactly: OK"}],
+                    max_completion_tokens=32,
+                )
+        except APITimeoutError as error:
+            raise RuntimeError("连接超时，请检查网络和服务状态。") from error
+        except APIConnectionError as error:
+            raise RuntimeError("无法连接服务，请检查网络和 Base URL。") from error
+        except APIStatusError as error:
+            message = {
+                401: "API Key 无效，请检查密钥。",
+                403: "服务拒绝访问，请检查 API Key 的权限。",
+                404: "找不到接口或模型，请检查 Base URL 和模型名称。",
+                429: "服务已限流或额度不足，请检查账户额度。",
+            }.get(
+                error.status_code,
+                f"服务返回 HTTP {error.status_code}，请检查 API 配置。",
+            )
+            raise RuntimeError(message) from error
+        if not response.choices or response.choices[0].message.content is None:
+            raise RuntimeError("服务已响应，但没有返回文本。请检查模型配置。")
+        return response.model or api.model
+
+    async def translate(
+        self,
+        files: list[Path],
+        output_directory: Path,
+        api: ApiSettings,
+    ) -> AsyncIterator[dict]:
+        if not files:
+            raise ValueError("请先添加 PDF 文件。")
+        if len({file.stem.casefold() for file in files}) != len(files):
+            raise ValueError("队列有同名 PDF，请分批翻译以免覆盖结果。")
+        output_directory.mkdir(parents=True, exist_ok=True)
+        engine = self.validate_api_settings(api)
+        settings = SettingsModel(
+            translate_engine_settings=engine,
+            translation=TranslationSettings(
+                lang_in="en",
+                lang_out="zh",
+                output=str(output_directory),
+                no_auto_extract_glossary=True,
+            ),
+        )
+        settings.validate_settings()
+
+        for pdf_file in files:
+            yield {"type": "file_start", "source_file": str(pdf_file)}
+            received_finish = False
+            async with aclosing(
+                do_translate_async_stream(settings, pdf_file)
+            ) as stream:
+                async for event in stream:
+                    received_finish |= event.get("type") == "finish"
+                    yield {**event, "source_file": str(pdf_file)}
+                    if event.get("type") == "error":
+                        return
+            if not received_finish:
+                raise RuntimeError(f"{pdf_file.name} 未生成翻译结果。")

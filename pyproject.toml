@@ -10,40 +10,21 @@ maintainers = [
 ]
 license = "AGPL-3.0"
 readme = "README.md"
-requires-python = ">=3.10,<3.14"
+requires-python = ">=3.12,<3.13"
 classifiers = [
     "Programming Language :: Python :: 3",
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "requests",
-    # for arm64 linux whells
-    "tqdm",
     "tenacity",
-    "numpy",
-    "ollama",
-    "xinference-client",
-    "deepl",
     "openai>=1.0.0",
-    "azure-ai-translation-text<=1.0.1",
-    # 5.36 has a bug, webui starts with a white screen
-    "gradio<5.36",
-    "tencentcloud-sdk-python-tmt",
-    "gradio-pdf>=0.0.21",
     "peewee>=3.17.8",
-    "fontTools",
-    "babeldoc>=0.7.1,<0.8.0",
+    "babeldoc==0.8.1",
     "rich",
-    "pydantic-settings>=2.8.1",
     "pydantic>=2.10.6",
     "httpx>=0.28.1",
-    "sse-starlette>=2.3.3",
-    "fastapi>=0.115.12",
-    "uvicorn>=0.34.2",
-    "legacy-cgi; python_version >= '3.13'",
-    "chardet>=5.2.0",
-    "gradio-i18n==0.3.4", # since we have hooked it for language selection
-    "pyyaml>=6.0.2",
+    "tomlkit",
+    "pyside6==6.12.1",
 ]
 
 [dependency-groups]
@@ -61,6 +42,7 @@ dev = [
     "mkdocs-material[recommended]>=9.6.4",
     "mkdocs-static-i18n>=1.3.0",
 ]
+package = ["pyinstaller==6.22.3"]
 
 [project.urls]
 Homepage = "https://github.com/PDFMathTranslate-next/PDFMathTranslate-next"
@@ -73,6 +55,12 @@ build-backend = "hatchling.build"
 pdf2zh = "pdf2zh_next.main:cli"
 pdf2zh2 = "pdf2zh_next.main:cli"
 pdf2zh_next = "pdf2zh_next.main:cli"
+
+[project.gui-scripts]
+zhiyi = "app.main:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["app", "pdf2zh_next"]
 
 [tool.flake8]
 ignore = ["E203", "E261", "E501", "W503", "E741"]
@@ -158,7 +146,6 @@ convention = "google"
 max-complexity = 10 # 函数圈复杂度阈值
 
 [tool.ruff.lint.per-file-ignores]
-"pdf2zh_next/gui.py" = ["S104"] # 忽略命名规范
 "tests/*" = ["S101"]            # 在测试文件中允许 assert
 "**/__init__.py" = ["F401"]     # 允许未使用的导入
 "docs/*" = ["A001"]

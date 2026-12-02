@@ -46,41 +46,18 @@ class TestBuildArgsParser:
         assert "basic" in field_name2type
         assert "translation" in field_name2type
 
-    def test_deepseek_thinking_mode_is_explicit_cli_value(self):
-        """Test DeepSeek thinking mode can be selected from CLI."""
-        parser, _ = build_args_parser()
 
-        args = parser.parse_args(["--deepseek", "--deepseek-thinking-mode", "disabled"])
 
-        assert args.deepseek is True
-        assert args.deepseek_thinking_mode == "disabled"
-
-    def test_term_deepseek_thinking_mode_is_explicit_cli_value(self):
-        """Test DeepSeek thinking can be explicitly enabled from CLI."""
-        parser, _ = build_args_parser()
-
-        args = parser.parse_args(
-            [
-                "--term-deepseek-thinking-mode",
-                "enabled",
-                "--term-deepseek-reasoning-effort",
-                "max",
-            ]
-        )
-
-        assert args.term_deepseek_thinking_mode == "enabled"
-        assert args.term_deepseek_reasoning_effort == "max"
-
-    def test_deepseek_thinking_omitted_stays_magic_default(self):
-        """Test omitted DeepSeek thinking mode does not override env/config."""
-        parser, _ = build_args_parser()
-
-        args = parser.parse_args(["--deepseek"])
-
-        assert args.deepseek is True
-        assert args.deepseek_thinking_mode is MagicDefault
 
 class TestConfigManager:
+    @pytest.fixture(autouse=True)
+    def set_test_api_settings(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setenv("PDF2ZH_OPENAI_API_KEY", "test-key")
+        monkeypatch.setenv("PDF2ZH_OPENAI_COMPATIBLE_API_KEY", "test-key")
+        monkeypatch.setenv(
+            "PDF2ZH_OPENAI_COMPATIBLE_BASE_URL", "https://api.example.test/v1"
+        )
+
     def test_singleton(self):
         """Test ConfigManager singleton pattern"""
         cm1 = ConfigManager()
@@ -167,105 +144,9 @@ class TestConfigManager:
         # Env settings should take precedence over defaults
         assert result["report_interval"] == 0.5
 
-    def test_deepseek_thinking_cli_omitted_preserves_env_true(
-        self, monkeypatch: pytest.MonkeyPatch
-    ):
-        """Test omitted DeepSeek thinking CLI mode preserves env precedence."""
-        monkeypatch.setenv("PDF2ZH_DEEPSEEK_THINKING_MODE", "enabled")
-        cm = ConfigManager()
-        parser, _ = build_args_parser()
-        args = parser.parse_args(["--deepseek"])
-        cli_args = {
-            k.replace("-", "_"): v
-            for k, v in vars(args).items()
-            if v is not MagicDefault
-        }
 
-        merged = cm.merge_settings(
-            [cm.parse_dict_vars(dict_vars=cli_args), cm.parse_env_vars()]
-        )
 
-        assert merged["deepseek_detail"]["deepseek_thinking_mode"] == "enabled"
 
-    def test_deepseek_thinking_cli_omitted_preserves_config_true(self):
-        """Test omitted DeepSeek thinking CLI mode preserves config precedence."""
-        cm = ConfigManager()
-        parser, _ = build_args_parser()
-        args = parser.parse_args(["--deepseek"])
-        cli_args = {
-            k.replace("-", "_"): v
-            for k, v in vars(args).items()
-            if v is not MagicDefault
-        }
-        config_args = {"deepseek_detail": {"deepseek_thinking_mode": "enabled"}}
-
-        merged = cm.merge_settings([cm.parse_dict_vars(dict_vars=cli_args), config_args])
-
-        assert merged["deepseek_detail"]["deepseek_thinking_mode"] == "enabled"
-
-    def test_deepseek_thinking_cli_mode_overrides_config_mode(self):
-        """Test DeepSeek CLI thinking mode uses normal precedence."""
-        cm = ConfigManager()
-        parser, _ = build_args_parser()
-        args = parser.parse_args(
-            [
-                "--deepseek",
-                "--deepseek-thinking-mode",
-                "disabled",
-                "--deepseek-reasoning-effort",
-                "max",
-            ]
-        )
-        cli_args = {
-            k.replace("-", "_"): v
-            for k, v in vars(args).items()
-            if v is not MagicDefault
-        }
-        config_args = {
-            "deepseek_detail": {
-                "deepseek_thinking_mode": "enabled",
-                "deepseek_reasoning_effort": "high",
-            }
-        }
-
-        merged = cm.merge_settings([cm.parse_dict_vars(dict_vars=cli_args), config_args])
-
-        assert merged["deepseek_detail"]["deepseek_thinking_mode"] == "disabled"
-        assert merged["deepseek_detail"]["deepseek_reasoning_effort"] == "max"
-
-    def test_term_deepseek_thinking_cli_mode_overrides_config_mode(self):
-        """Test term DeepSeek CLI thinking mode uses normal precedence."""
-        cm = ConfigManager()
-        parser, _ = build_args_parser()
-        args = parser.parse_args(
-            [
-                "--term-deepseek",
-                "--term-deepseek-thinking-mode",
-                "disabled",
-                "--term-deepseek-reasoning-effort",
-                "max",
-            ]
-        )
-        cli_args = {
-            k.replace("-", "_"): v
-            for k, v in vars(args).items()
-            if v is not MagicDefault
-        }
-        config_args = {
-            "term_deepseek_detail": {
-                "term_deepseek_thinking_mode": "enabled",
-                "term_deepseek_reasoning_effort": "high",
-            }
-        }
-
-        merged = cm.merge_settings([cm.parse_dict_vars(dict_vars=cli_args), config_args])
-
-        assert merged["term_deepseek"] is True
-        assert (
-            merged["term_deepseek_detail"]["term_deepseek_thinking_mode"]
-            == "disabled"
-        )
-        assert merged["term_deepseek_detail"]["term_deepseek_reasoning_effort"] == "max"
 
     def test_initialize_config(self, monkeypatch: pytest.MonkeyPatch):
         """Test complete configuration initialization"""
@@ -281,7 +162,8 @@ class TestConfigManager:
             debug=True,
             report_interval=MagicDefault,  # Should use env var
             qps=15,  # Should override env var
-            google=True,
+            openai=True,
+            openai_detail={"openai_api_key": "test-key"},
         )
 
         # Initialize configuration
@@ -408,6 +290,8 @@ class TestConfigManager:
                 debug=MagicDefault,
                 qps=MagicDefault,
                 report_interval=MagicDefault,
+                openai=True,
+                openai_detail={"openai_api_key": "test-key"},
             )
             cm.default_config_file_path = default_config
             # Initialize configuration
@@ -506,15 +390,12 @@ class TestConfigManager:
         )
         assert isinstance(default_config["basic"]["debug"], bool)
         assert isinstance(default_config["translation"]["qps"], int | float)
-        assert "deepseek_thinking_mode" in default_config["deepseek_detail"]
-        assert "deepseek_reasoning_effort" in default_config["deepseek_detail"]
-        assert default_config["deepseek_detail"]["deepseek_thinking_mode"] is None
-        assert "term_deepseek_thinking_mode" in default_config["term_deepseek_detail"]
-        assert "term_deepseek_reasoning_effort" in default_config["term_deepseek_detail"]
-        assert (
-            default_config["term_deepseek_detail"]["term_deepseek_thinking_mode"]
-            is None
-        )
+        assert "openai_compatible_api_key" in default_config[
+            "openaicompatible_detail"
+        ]
+        assert "term_openai_compatible_api_key" in default_config[
+            "term_openaicompatible_detail"
+        ]
 
     def test_settings_not_initialized(self):
         """Test accessing settings before initialization"""
@@ -532,6 +413,8 @@ class TestConfigManager:
             config_file="nonexistent.toml",
             debug=MagicDefault,
             report_interval=MagicDefault,
+            openai=True,
+            openai_detail={"openai_api_key": "test-key"},
         )
 
         # Mock command line arguments
@@ -552,6 +435,8 @@ class TestConfigManager:
             config_file=str(invalid_config),
             debug=MagicDefault,
             report_interval=MagicDefault,
+            openai=True,
+            openai_detail={"openai_api_key": "test-key"},
         )
 
         # Mock command line arguments
@@ -658,6 +543,8 @@ class TestConfigManager:
             qps=MagicDefault,  # Should use env var
             report_interval=MagicDefault,  # Should use env var
             input_files={test_input_pdf.as_posix()},  # Add a test file
+            openai=True,
+            openai_detail={"openai_api_key": "test-key"},
         )
 
         # Initialize with all sources
@@ -701,10 +588,10 @@ class TestConfigManager:
         cm = ConfigManager()
 
         cli_args = {
-            "google": True,
+            "openai": True,
         }
         env_vars = {
-            "bing": True,
+            "openaicompatible": True,
         }
         default_config = {
             "openai": True,
@@ -713,9 +600,8 @@ class TestConfigManager:
         result = cm.merge_settings([cli_args, env_vars, default_config])
 
         # Only the highest-priority engine (from CLI) should be enabled
-        assert result.get("google") is True
-        assert result.get("bing") is not True
-        assert result.get("openai") is not True
+        assert result.get("openai") is True
+        assert result.get("openaicompatible") is not True
 
     def test_merge_settings_term_engine_priority(self):
         """Higher priority config should determine term translation engine"""
@@ -725,18 +611,17 @@ class TestConfigManager:
             "term_openai": True,
         }
         env_vars = {
-            "term_deepseek": True,
+            "term_openaicompatible": True,
         }
         default_config = {
-            "term_ollama": True,
+            "term_openaicompatible": True,
         }
 
         result = cm.merge_settings([cli_args, env_vars, default_config])
 
         # Only the highest-priority term engine (from CLI) should be enabled
         assert result.get("term_openai") is True
-        assert result.get("term_deepseek") is not True
-        assert result.get("term_ollama") is not True
+        assert result.get("term_openaicompatible") is not True
 
     def test_merge_settings_translation_and_term_engine_independence(self):
         """Translation and term engines should be chosen independently"""
@@ -744,7 +629,7 @@ class TestConfigManager:
 
         # CLI selects translation engine only
         cli_args = {
-            "google": True,
+            "openaicompatible": True,
         }
         # Env selects term engine only
         env_vars = {
@@ -753,15 +638,15 @@ class TestConfigManager:
         # Default config selects different engines
         default_config = {
             "openai": True,
-            "term_deepseek": True,
+            "term_openaicompatible": True,
         }
 
         result = cm.merge_settings([cli_args, env_vars, default_config])
 
         # Translation engine should come from CLI
-        assert result.get("google") is True
+        assert result.get("openaicompatible") is True
         assert result.get("openai") is not True
 
         # Term engine should come from env
         assert result.get("term_openai") is True
-        assert result.get("term_deepseek") is not True
+        assert result.get("term_openaicompatible") is not True

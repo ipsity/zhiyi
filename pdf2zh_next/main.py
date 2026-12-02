@@ -88,16 +88,6 @@ async def main() -> int:
     logger.info("Warmup babeldoc assets...")
     babeldoc.assets.assets.warmup()
 
-    if settings.basic.gui:
-        from pdf2zh_next.gui import setup_gui
-
-        setup_gui(
-            auth_file=settings.gui_settings.auth_file,
-            welcome_page=settings.gui_settings.welcome_page,
-            server_port=settings.gui_settings.server_port,
-        )
-        return 0
-
     assert len(settings.basic.input_files) >= 1, "At least one input file is required"
     await do_translate_file_async(settings, ignore_error=True)
     return 0

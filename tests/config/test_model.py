@@ -5,7 +5,6 @@ from pdf2zh_next.config.cli_env_model import CLIEnvSettingsModel
 from pdf2zh_next.config.model import BasicSettings
 from pdf2zh_next.config.model import PDFSettings
 from pdf2zh_next.config.model import TranslationSettings
-from pdf2zh_next.config.translate_engine_model import CLISettings
 from pdf2zh_next.config.translate_engine_model import OpenAISettings
 
 
@@ -104,7 +103,6 @@ class TestPDFSettings:
         assert settings.use_alternating_pages_dual is False
         assert settings.watermark_output_mode == "watermarked"
         assert settings.max_pages_per_part is None
-        assert settings.translate_table_text is True
 
     def test_watermark_mode_validation(self):
         """Test watermark mode validation"""
@@ -221,40 +219,10 @@ class TestOpenAISettings:
 
 
 class TestCLISettings:
-    def test_valid_command_with_args_and_stdin_default(self):
-        settings = CLISettings(
-            clitranslator_command="your-translator-command --flag value"
-        )
-        settings.validate_settings()
 
-    def test_requires_command(self):
-        settings = CLISettings(clitranslator_command="")
-        with pytest.raises(ValueError, match="CLI command is required"):
-            settings.validate_settings()
 
-    def test_invalid_cli_command(self):
-        settings = CLISettings(
-            clitranslator_command="your-translator-command 'unterminated"
-        )
-        with pytest.raises(ValueError, match="Invalid clitranslator_command"):
-            settings.validate_settings()
 
-    def test_valid_postprocess_command(self):
-        settings = CLISettings(
-            clitranslator_command="your-translator-command",
-            clitranslator_postprocess_command="jq -r .result.translation",
-        )
-        settings.validate_settings()
 
-    def test_invalid_postprocess_command(self):
-        settings = CLISettings(
-            clitranslator_command="your-translator-command",
-            clitranslator_postprocess_command="jq 'unterminated",
-        )
-        with pytest.raises(
-            ValueError, match="Invalid clitranslator_postprocess_command"
-        ):
-            settings.validate_settings()
 
     def test_base_url_handling(self):
         """Test base URL handling"""
@@ -343,7 +311,8 @@ class TestCLIEnvSettingsModel:
         """Test settings validation"""
         # Test missing translation service
         settings = CLIEnvSettingsModel()
-        settings.validate_settings()
+        with pytest.raises(ValueError, match="OpenAI Compatible API key is required"):
+            settings.validate_settings()
 
         # Test missing OpenAI API key
         settings = CLIEnvSettingsModel(openai=True)

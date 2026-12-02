@@ -43,7 +43,6 @@ class BasicSettings(BaseModel):
         default=set(), description="Input PDF files to process"
     )
     debug: bool = Field(default=False, description="Enable debug mode")
-    gui: bool = Field(default=False, description="Enable GUI mode")
     warmup: bool = Field(
         default=False, description="Only download and verify required assets then exit"
     )
@@ -56,27 +55,6 @@ class BasicSettings(BaseModel):
         description="Restore offline assets package from the specified file",
     )
     version: bool = Field(default=False, description="Show version then exit")
-
-
-class GUISettings(BaseModel):
-    """GUI related settings"""
-
-    share: bool = Field(default=False, description="Enable sharing mode")
-    auth_file: str | None = Field(
-        default=None, description="Path to the authentication file"
-    )
-    welcome_page: str | None = Field(
-        default=None, description="Path to the welcome page html file"
-    )
-    enabled_services: str | None = Field(default=None, description="Enabled services")
-    disable_gui_sensitive_input: bool = Field(
-        default=False, description="Disable GUI sensitive input"
-    )
-    disable_config_auto_save: bool = Field(
-        default=False, description="Disable automatic saving of configuration"
-    )
-    server_port: int = Field(default=7860, description="WebUI port")
-    ui_lang: str | None = Field(default="en", description="UI language")
 
 
 class TranslationSettings(BaseModel):
@@ -120,7 +98,7 @@ class TranslationSettings(BaseModel):
         description="Maximum number of workers for term extraction translation pool. If not set or 0, will follow pool_max_workers.",
     )
     no_auto_extract_glossary: bool = Field(
-        default=False,
+        default=True,
         description="Disable auto extract glossary",
     )
     primary_font_family: str | None = Field(
@@ -173,9 +151,6 @@ class PDFSettings(BaseModel):
     max_pages_per_part: int | None = Field(
         default=None, description="Maximum pages per part for split translation"
     )
-    translate_table_text: bool = Field(
-        default=True, description="Translate table text (experimental)"
-    )
     skip_scanned_detection: bool = Field(
         default=False, description="Skip scanned detection"
     )
@@ -225,7 +200,6 @@ class SettingsModel(BaseModel):
     basic: BasicSettings = Field(default_factory=BasicSettings)
     translation: TranslationSettings = Field(default_factory=TranslationSettings)
     pdf: PDFSettings = Field(default_factory=PDFSettings)
-    gui_settings: GUISettings = Field(default_factory=GUISettings)
     translate_engine_settings: TRANSLATION_ENGINE_SETTING_TYPE | None = Field(
         description="Translation engine settings", discriminator="translate_engine_type"
     )
@@ -430,9 +404,6 @@ class SettingsModel(BaseModel):
                 "After enabling automatic OCR Workaround, scan version detection will be forcibly enabled."
             )
 
-        if self.translate_engine_settings.translate_engine_type == "SiliconFlowFree":
-            # Force qps to 20 for SiliconFlowFree
-            self.translation.qps = 20
 
     def parse_pages(self) -> list[tuple[int, int]] | None:
         """Parse pages string into list of page ranges"""

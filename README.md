@@ -1,3 +1,5 @@
+> 知译 Windows 桌面版的安装、API 配置和构建方法见 [知译使用说明](README-知译.md)。下文记录上游 PDFMathTranslate-next 项目。
+
 <div align="center">
 
 <img src="./docs/images/banner.png" width="320px"  alt="banner"/>
