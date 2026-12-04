@@ -73,6 +73,9 @@ class TranslationSettings(BaseModel):
         default=None, description="Output directory for translated files"
     )
     qps: int = Field(default=4, description="QPS limit for translation service")
+    adaptive_concurrency: bool = Field(
+        default=False, description="Adjust OpenAI request concurrency and pacing automatically"
+    )
     ignore_cache: bool = Field(default=False, description="Ignore translation cache")
     custom_system_prompt: str | None = Field(
         default=None,
@@ -190,6 +193,9 @@ class PDFSettings(BaseModel):
 
 class SettingsModel(BaseModel):
     """Main settings class that combines all sub-settings"""
+
+    _document_checkpoint: Path | None = None
+    _paragraph_report: Path | None = None
 
     config_file: str | None = Field(
         default=None, description="Path to the configuration file"

@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import asyncio
+import hashlib
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
 from app.services.settings_service import ApiSettings
@@ -14,6 +17,22 @@ from pdf2zh_next.config.model import SettingsModel
 from pdf2zh_next.config.model import TranslationSettings
 from pdf2zh_next.config.translate_engine_model import OpenAICompatibleSettings
 from pdf2zh_next.high_level import do_translate_async_stream
+from pdf2zh_next.const import DEFAULT_CONFIG_DIR
+from pdf2zh_next.translator.document_checkpoint import DocumentCheckpoint
+
+
+def _checkpoint_path(pdf_file, settings):
+    with pdf_file.open("rb") as source:
+        fingerprint = hashlib.file_digest(source, "sha256")
+    fingerprint.update(
+        settings.translate_engine_settings.model_dump_json(
+            exclude={"openai_api_key", "openai_compatible_api_key"}
+        ).encode()
+    )
+    fingerprint.update(
+        settings.translation.model_dump_json(exclude={"output"}).encode()
+    )
+    return DEFAULT_CONFIG_DIR / "checkpoints" / (fingerprint.hexdigest() + ".sqlite3")
 
 
 class TranslationService:
@@ -83,20 +102,75 @@ class TranslationService:
                 lang_out="zh",
                 output=str(output_directory),
                 no_auto_extract_glossary=True,
+                adaptive_concurrency=True,
             ),
         )
         settings.validate_settings()
 
         for pdf_file in files:
             yield {"type": "file_start", "source_file": str(pdf_file)}
-            received_finish = False
-            async with aclosing(
-                do_translate_async_stream(settings, pdf_file)
-            ) as stream:
-                async for event in stream:
-                    received_finish |= event.get("type") == "finish"
-                    yield {**event, "source_file": str(pdf_file)}
-                    if event.get("type") == "error":
-                        return
-            if not received_finish:
-                raise RuntimeError(f"{pdf_file.name} 未生成翻译结果。")
+            settings.translation.output = str(output_directory)
+            settings._document_checkpoint = await asyncio.to_thread(
+                _checkpoint_path, pdf_file, settings
+            )
+            checkpoint = DocumentCheckpoint(settings._document_checkpoint)
+            with TemporaryDirectory(dir=output_directory, prefix=".zhiyi-") as folder:
+                stage = Path(folder)
+                settings.translation.output = folder
+                settings._paragraph_report = stage / "translate_tracking.json"
+                partial = None
+                for attempt in range(2):
+                    finish = None
+                    settings._paragraph_report.unlink(missing_ok=True)
+                    async with aclosing(
+                        do_translate_async_stream(settings, pdf_file)
+                    ) as stream:
+                        async for event in stream:
+                            if event["type"] == "finish":
+                                finish = event
+                                break
+                            if event["type"] == "error" and partial:
+                                break
+                            yield {**event, "source_file": str(pdf_file)}
+                            if event["type"] == "error":
+                                return
+                    if finish is None and partial:
+                        yield partial
+                        break
+                    if finish is None or not settings._paragraph_report.is_file():
+                        raise RuntimeError(f"{pdf_file.name} 缺少段落核对结果。")
+                    total, pending = await asyncio.to_thread(
+                        checkpoint.reconcile, settings._paragraph_report
+                    )
+                    result = finish["translate_result"]
+                    paths = [Path(result.dual_pdf_path), Path(result.mono_pdf_path)]
+                    if any(
+                        p.parent.resolve() != stage.resolve() or not p.is_file()
+                        for p in paths
+                    ):
+                        raise RuntimeError(f"{pdf_file.name} 的 PDF 尚未全部写出。")
+                    outputs = []
+                    for path in paths:
+                        name = path.stem + ".待补译.pdf" if pending else path.name
+                        outputs.append(path.replace(output_directory / name))
+                    result.dual_pdf_path, result.mono_pdf_path = outputs
+                    for alias, original, published in zip(
+                        ("no_watermark_dual_pdf_path", "no_watermark_mono_pdf_path"),
+                        paths,
+                        outputs,
+                    ):
+                        if getattr(result, alias, None) == original:
+                            setattr(result, alias, published)
+                    outcome = {
+                        **finish,
+                        "type": "partial" if pending else "finish",
+                        "total": total,
+                        "pending": len(pending),
+                        "source_file": str(pdf_file),
+                    }
+                    if pending and attempt == 0:
+                        partial = outcome
+                        yield {**outcome, "type": "repair"}
+                        continue
+                    yield outcome
+                    break

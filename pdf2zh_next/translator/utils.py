@@ -6,9 +6,11 @@ from pdf2zh_next.config.translate_engine_model import (
     NOT_SUPPORTED_TRANSLATION_ENGINE_SETTING_TYPE,
 )
 from pdf2zh_next.config.translate_engine_model import TRANSLATION_ENGINE_METADATA
+from pdf2zh_next.config.translate_engine_model import OpenAISettings
 from pdf2zh_next.config.translate_engine_model import TranslateEngineSettingError
 from pdf2zh_next.translator.base_rate_limiter import BaseRateLimiter
 from pdf2zh_next.translator.base_translator import BaseTranslator
+from pdf2zh_next.translator.rate_limiter.adaptive import MAX_ADAPTIVE_REQUESTS
 from pdf2zh_next.translator.rate_limiter.qps_rate_limiter import QPSRateLimiter
 
 logger = logging.getLogger(__name__)
@@ -70,7 +72,9 @@ def _create_translator_instance(
                 )
 
             # Health check: perform a short translation ignoring cache to validate translator availability
-            translator.translate("Hello", ignore_cache=True)
+            checkpoint = getattr(translator, "checkpoint", None)
+            if checkpoint is None or not checkpoint.has_replies():
+                translator.translate("Hello", ignore_cache=True)
             return translator, recommended_qps, recommended_pool_max_workers
 
     raise ValueError("No translator found")
@@ -79,6 +83,12 @@ def _create_translator_instance(
 def get_translator(settings: SettingsModel) -> BaseTranslator:
     """Get main translator instance according to translate_engine_settings."""
     translator_config = settings.translate_engine_settings
+    if (
+        settings.translation.adaptive_concurrency
+        and isinstance(translator_config, OpenAISettings)
+        and not settings.translation.pool_max_workers
+    ):
+        settings.translation.pool_max_workers = MAX_ADAPTIVE_REQUESTS
     rate_limiter = get_rate_limiter(settings.translation.qps)
     translator, recommended_qps, recommended_pool_max_workers = (
         _create_translator_instance(
@@ -110,10 +120,14 @@ def get_term_translator(settings: SettingsModel) -> BaseTranslator | None:
     # Prefer dedicated term_qps, fallback to main qps when not set
     term_qps = settings.translation.term_qps or settings.translation.qps
     rate_limiter = get_rate_limiter(term_qps)
+    term_limits = settings.translation.model_copy(update={
+        "pool_max_workers": settings.translation.term_pool_max_workers
+        or settings.translation.pool_max_workers,
+    })
 
     translator, recommended_qps, recommended_pool_max_workers = (
         _create_translator_instance(
-            settings=settings,
+            settings=settings.model_copy(update={"translation": term_limits}),
             translator_config=translator_config,
             rate_limiter=rate_limiter,
             enforce_glossary_support=False,

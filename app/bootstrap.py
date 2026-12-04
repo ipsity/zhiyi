@@ -1,8 +1,10 @@
 import sys
 from pathlib import Path
+from zipfile import BadZipFile
 
 from babeldoc.assets.assets import async_warmup
-from babeldoc.assets.assets import restore_offline_assets_package_async
+from pdf2zh_next.desktop_assets import ZH_ASSETS_FILENAME
+from pdf2zh_next.desktop_assets import restore_zh_assets
 
 _assets_ready = False
 
@@ -15,9 +17,10 @@ async def prepare_assets() -> None:
     try:
         if getattr(sys, "frozen", False):
             assets = Path(sys.executable).with_name("assets")
-            await restore_offline_assets_package_async(assets)
-        await async_warmup()
-    except SystemExit as error:
+            restore_zh_assets(assets / ZH_ASSETS_FILENAME)
+        else:
+            await async_warmup()
+    except (OSError, ValueError, BadZipFile, SystemExit) as error:
         raise RuntimeError(
             "无法准备 PDF 引擎资源，请检查网络或重新解压程序。"
         ) from error

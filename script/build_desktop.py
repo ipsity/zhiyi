@@ -3,15 +3,46 @@ import shutil
 import struct
 import subprocess
 import sys
+from hashlib import sha3_256
 from importlib.metadata import distributions
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from zipfile import ZIP_DEFLATED
 from zipfile import ZipFile
 
 from babeldoc.assets.assets import generate_offline_assets_package
 from babeldoc.assets.assets import get_offline_assets_tag
+from pdf2zh_next.desktop_assets import ZH_ASSETS_FILENAME
+from pdf2zh_next.desktop_assets import zh_asset_checksums
 
 ROOT = Path(__file__).resolve().parent.parent
 BABELDOC_COMMIT = "082cfd5b71eb6372a303dc692102314b7d9f5d43"
+
+
+def build_zh_assets(assets: Path) -> Path:
+    full_bundle = assets / f"offline_assets_{get_offline_assets_tag()}.zip"
+    if not full_bundle.is_file():
+        generate_offline_assets_package(assets)
+
+    destination = assets / ZH_ASSETS_FILENAME
+    with NamedTemporaryFile(dir=assets, delete=False) as tmp:
+        temporary = Path(tmp.name)
+    try:
+        with (
+            ZipFile(full_bundle) as source,
+            ZipFile(
+                temporary, "w", compression=ZIP_DEFLATED, compresslevel=9
+            ) as target,
+        ):
+            for member, checksum in zh_asset_checksums().items():
+                data = source.read(member)
+                if sha3_256(data).hexdigest() != checksum:
+                    raise ValueError(f"Invalid BabelDOC resource: {member}")
+                target.writestr(member, data)
+        temporary.replace(destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return destination
 
 
 def write_licenses(destination: Path) -> None:
@@ -42,7 +73,7 @@ def write_licenses(destination: Path) -> None:
         "\n".join(sorted(entries)) + "\n", encoding="utf-8"
     )
     (destination / "BabelDOC-assets.txt").write_text(
-        "BabelDOC 0.8.1 offline resources\n"
+        "BabelDOC 0.8.1 offline resources (Simplified Chinese font subset)\n"
         "Fonts and CMaps: https://github.com/funstory-ai/BabelDOC-Assets#fonts-and-licenses\n"
         "Model and tokenizer files: see the upstream URLs and checksums in "
         "source/BabelDOC-v0.8.1.zip, babeldoc/assets/embedding_assets_metadata.py\n",
@@ -57,6 +88,7 @@ def main() -> None:
     parser.add_argument(
         "--babeldoc-source", type=Path, default=ROOT.parent / "babeldoc"
     )
+    parser.add_argument("--dist-dir", type=Path, default=ROOT / "dist")
     args = parser.parse_args()
     if (
         sys.platform != "win32"
@@ -83,10 +115,7 @@ def main() -> None:
             "Provide the BabelDOC source archive or a Git checkout with Git on PATH."
         )
     scratch = ROOT / "build"
-    assets = scratch / "assets"
-    assets_zip = assets / f"offline_assets_{get_offline_assets_tag()}.zip"
-    if not assets_zip.is_file():
-        generate_offline_assets_package(assets)
+    assets_zip = build_zh_assets(scratch / "assets")
 
     subprocess.run(
         [
@@ -118,13 +147,13 @@ def main() -> None:
             "--workpath",
             str(scratch / "pyinstaller"),
             "--distpath",
-            str(ROOT / "dist"),
+            str(args.dist_dir.resolve()),
             str(ROOT / "app" / "main.py"),
         ],
         cwd=ROOT,
         check=True,
     )
-    release = ROOT / "dist" / "知译"
+    release = args.dist_dir.resolve() / "知译"
     (release / "assets").mkdir()
     shutil.copyfile(assets_zip, release / "assets" / assets_zip.name)
     shutil.copyfile(ROOT / "README-知译.md", release / "README.md")

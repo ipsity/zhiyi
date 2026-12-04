@@ -88,7 +88,6 @@ class TranslationWorker(QThread):
                 self._loop = None
 
     async def _consume(self) -> None:
-        await self._service.test_connection(self._api)
         self.event_received.emit({"type": "preparing"})
         await prepare_assets()
         async with aclosing(

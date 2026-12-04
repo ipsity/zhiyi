@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from dataclasses import field
+from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QSettings
@@ -41,6 +43,43 @@ class SettingsService:
 
     def save_output_directory(self, path: Path) -> None:
         self._settings.setValue("output/directory", str(path))
+        self._sync()
+
+    def load_recent_results(self) -> list[dict]:
+        raw = self._settings.value("history/recent", "")
+        if not raw:
+            return []
+        try:
+            entries = json.loads(str(raw))
+        except (TypeError, ValueError):
+            return []
+        if not isinstance(entries, list):
+            return []
+        return [entry for entry in entries if isinstance(entry, dict)][:6]
+
+    def add_recent_result(
+        self,
+        source: str,
+        dual: str | Path | None,
+        mono: str | Path | None,
+    ) -> None:
+        entries = [
+            entry
+            for entry in self.load_recent_results()
+            if entry.get("source") != source
+        ]
+        entries.insert(
+            0,
+            {
+                "source": source,
+                "dual": str(dual) if dual else "",
+                "mono": str(mono) if mono else "",
+                "time": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            },
+        )
+        self._settings.setValue(
+            "history/recent", json.dumps(entries[:6], ensure_ascii=False)
+        )
         self._sync()
 
     def _sync(self) -> None:

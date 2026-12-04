@@ -5,6 +5,7 @@ import multiprocessing
 import multiprocessing.connection
 import multiprocessing.queues
 import queue
+import sys
 import threading
 import traceback
 from collections.abc import AsyncGenerator
@@ -23,6 +24,7 @@ from babeldoc.main import create_progress_handler
 from rich.logging import RichHandler
 
 from pdf2zh_next.config.model import SettingsModel
+from pdf2zh_next.desktop_assets import use_zh_font_family
 from pdf2zh_next.translator import get_term_translator
 from pdf2zh_next.translator import get_translator
 from pdf2zh_next.utils import asynchronize
@@ -136,7 +138,6 @@ def _translate_wrapper(
         # Multiple ThreadPoolExecutor threads hit this simultaneously
         # (cache race), producing many popups. Pre-filling the cache
         # prevents the subprocess call entirely.
-        import sys
         if sys.platform == "win32":
             try:
                 import joblib.externals.loky.backend.context as _loky_ctx
@@ -154,6 +155,9 @@ def _translate_wrapper(
                     exc_info=True,
                 )
 
+        # The desktop child has a verified zh-only resource bundle.
+        if getattr(sys, "frozen", False) and settings.translation.lang_out == "zh":
+            use_zh_font_family()
         config = create_babeldoc_config(settings, file)
 
         def cancel_recv_thread():
@@ -169,6 +173,13 @@ def _translate_wrapper(
         cancel_t.start()
 
         async def translate_wrapper_async():
+            async def report_activity():
+                while True:
+                    await asyncio.sleep(1)
+                    admission = config.translator.client._client.admission
+                    pipe_progress_send.send({"type": "request_activity", **admission.snapshot()})
+
+            activity = asyncio.create_task(report_activity()) if settings._paragraph_report else None
             try:
                 async for event in babeldoc_translate(config):
                     logger.debug(f"sub process generate event: {event}")
@@ -286,6 +297,11 @@ def _translate_wrapper(
                 except Exception as pipe_err:
                     if not cancel_event.is_set():
                         logger.error(f"Failed to send error through pipe: {pipe_err}")
+
+            finally:
+                if activity is not None:
+                    activity.cancel()
+                    await asyncio.gather(activity, return_exceptions=True)
 
         # Run the async translation in the subprocess's event loop
         try:
@@ -529,6 +545,15 @@ def _get_glossaries(settings: SettingsModel) -> list[Glossary] | None:
     return glossaries
 
 
+class DesktopDocumentConfig(BabelDOCConfig):
+    """Retain the final paragraph reconciliation outside the engine's temp files."""
+
+    def get_working_file_path(self, filename):
+        if filename == "translate_tracking.json":
+            return self.paragraph_report
+        return super().get_working_file_path(filename)
+
+
 def create_babeldoc_config(settings: SettingsModel, file: Path) -> BabelDOCConfig:
     if not isinstance(settings, SettingsModel):
         raise ValueError(f"{type(settings)} is not SettingsModel")
@@ -537,6 +562,11 @@ def create_babeldoc_config(settings: SettingsModel, file: Path) -> BabelDOCConfi
         raise ValueError("No translator found")
 
     if (
+        settings.translation.adaptive_concurrency
+        and settings.translation.no_auto_extract_glossary
+    ):
+        term_extraction_translator = translator
+    elif (
         settings.term_extraction_engine_settings == settings.translate_engine_settings
         and settings.translation.term_qps == settings.translation.qps
     ):
@@ -574,7 +604,8 @@ def create_babeldoc_config(settings: SettingsModel, file: Path) -> BabelDOCConfi
         watermark_output_mode, BabelDOCWatermarkMode.Watermarked
     )
 
-    babeldoc_config = BabelDOCConfig(
+    config_type = DesktopDocumentConfig if settings._paragraph_report else BabelDOCConfig
+    babeldoc_config = config_type(
         input_file=file,
         font=None,
         pages=settings.pdf.pages,
@@ -622,6 +653,8 @@ def create_babeldoc_config(settings: SettingsModel, file: Path) -> BabelDOCConfi
         term_extraction_translator=term_extraction_translator,
         term_pool_max_workers=settings.translation.term_pool_max_workers,
     )
+    if settings._paragraph_report:
+        babeldoc_config.paragraph_report = settings._paragraph_report
     return babeldoc_config
 
 

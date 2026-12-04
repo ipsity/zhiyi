@@ -1,6 +1,7 @@
 import contextlib
 import logging
 import re
+import threading
 from abc import ABC
 from abc import abstractmethod
 
@@ -11,6 +12,17 @@ from pdf2zh_next.translator.cache import TranslationCache
 logger = logging.getLogger(__name__)
 
 
+class _PendingTranslation:
+    """One in-flight translation shared by every thread asking for the text."""
+
+    __slots__ = ("error", "event", "result")
+
+    def __init__(self):
+        self.event = threading.Event()
+        self.result = None
+        self.error: BaseException | None = None
+
+
 class BaseTranslator(ABC):
     # Due to cache limitations, name should be within 20 characters.
     # cache.py: translate_engine = CharField(max_length=20)
@@ -18,6 +30,8 @@ class BaseTranslator(ABC):
 
     name = "base"
     lang_map = {}
+    # HTTP-aware engines can pace each network attempt, including retries.
+    rate_limit_at_transport = False
 
     def __init__(
         self,
@@ -51,6 +65,9 @@ class BaseTranslator(ABC):
 
         self.translate_call_count = 0
         self.translate_cache_call_count = 0
+        self.translate_coalesced_count = 0
+        self._pending_lock = threading.Lock()
+        self._pending_translations: dict[object, _PendingTranslation] = {}
 
     def __del__(self):
         with contextlib.suppress(Exception):
@@ -59,6 +76,9 @@ class BaseTranslator(ABC):
             )
             logger.info(
                 f"{self.name} translate cache call count: {self.translate_cache_call_count}",
+            )
+            logger.info(
+                f"{self.name} translate coalesced call count: {self.translate_coalesced_count}",
             )
 
     def add_cache_impact_parameters(self, k: str, v):
@@ -69,6 +89,14 @@ class BaseTranslator(ABC):
         """
         self.cache.add_params(k, v)
 
+    @staticmethod
+    def _coalesce_key(text, rate_limit_params: dict | None):
+        if not rate_limit_params:
+            return text
+        return text, tuple(
+            sorted((str(key), str(value)) for key, value in rate_limit_params.items())
+        )
+
     def translate(self, text, ignore_cache=False, rate_limit_params: dict = None):
         """
         Translate the text, and the other part should call this method.
@@ -76,7 +104,8 @@ class BaseTranslator(ABC):
         :return: translated text
         """
         self.translate_call_count += 1
-        if not (self.ignore_cache or ignore_cache):
+        use_cache = not (self.ignore_cache or ignore_cache)
+        if use_cache:
             try:
                 cache = self.cache.get(text)
                 if cache is not None:
@@ -84,11 +113,47 @@ class BaseTranslator(ABC):
                     return cache
             except Exception as e:
                 logger.debug(f"try get cache failed, ignore it: {e}")
-        self.rate_limiter.wait(rate_limit_params)
-        translation = self.do_translate(text, rate_limit_params)
-        if not (self.ignore_cache or ignore_cache):
+
+        if not use_cache:
+            if not self.rate_limit_at_transport:
+                self.rate_limiter.wait(rate_limit_params)
+            return self.do_translate(text, rate_limit_params)
+
+        # Repeated strings (running headers, footers, labels) often reach the
+        # workers at the same time. Let one thread call the API, reuse its
+        # result for the others instead of paying for duplicate requests.
+        key = self._coalesce_key(text, rate_limit_params)
+        while True:
+            with self._pending_lock:
+                entry = self._pending_translations.get(key)
+                leader = entry is None
+                if leader:
+                    entry = _PendingTranslation()
+                    self._pending_translations[key] = entry
+            if not leader:
+                entry.event.wait()
+                if entry.error is None:
+                    self.translate_coalesced_count += 1
+                    return entry.result
+                # The leader failed; retry as a new leader.
+                continue
+
+            try:
+                if not self.rate_limit_at_transport:
+                    self.rate_limiter.wait(rate_limit_params)
+                translation = self.do_translate(text, rate_limit_params)
+            except BaseException as error:
+                entry.error = error
+                entry.event.set()
+                with self._pending_lock:
+                    self._pending_translations.pop(key, None)
+                raise
+            entry.result = translation
             self.cache.set(text, translation)
-        return translation
+            entry.event.set()
+            with self._pending_lock:
+                self._pending_translations.pop(key, None)
+            return translation
 
     def llm_translate(self, text, ignore_cache=False, rate_limit_params: dict = None):
         """
@@ -105,7 +170,8 @@ class BaseTranslator(ABC):
                     return cache
             except Exception as e:
                 logger.debug(f"try get cache failed, ignore it: {e}")
-        self.rate_limiter.wait(rate_limit_params)
+        if not self.rate_limit_at_transport:
+            self.rate_limiter.wait(rate_limit_params)
         translation = self.do_llm_translate(text, rate_limit_params)
         if not (self.ignore_cache or ignore_cache):
             self.cache.set(text, translation)

@@ -1,0 +1,142 @@
+"""Resume a desktop translation and reconcile it with BabelDOC's paragraph tracking."""
+
+from collections import Counter
+from contextlib import closing
+from hashlib import sha256
+import json
+from pathlib import Path
+import sqlite3
+
+
+def batch_reply(prompt, reply):
+    # BabelDOC's batch protocol expects one result per input. A null output
+    # requests native single-paragraph fallback without discarding valid siblings.
+    items = json.loads(prompt.split("## Here is the input:\n\n", 1)[1])
+    try:
+        value = reply.strip()
+        if value.startswith("```"):
+            value = value.split("\n", 1)[-1].removesuffix("```")
+        rows = json.loads(value)
+    except (ValueError, AttributeError):
+        rows = []
+    if isinstance(rows, dict):
+        rows = (
+            [rows]
+            if "id" in rows
+            else next((v for v in rows.values() if isinstance(v, list)), [])
+        )
+    valid = {}
+    counts = Counter()
+    for row in rows if isinstance(rows, list) else ():
+        if not isinstance(row, dict) or type(row.get("id")) is not int:
+            continue
+        key = row["id"]
+        counts[key] += 1
+        output = row.get("output")
+        if isinstance(output, str) and output.strip():
+            valid[key] = output
+    return json.dumps(
+        [
+            {
+                "id": item["id"],
+                "output": valid.get(item["id"]) if counts[item["id"]] == 1 else None,
+            }
+            for item in items
+        ],
+        ensure_ascii=False,
+    )
+
+
+class DocumentCheckpoint:
+    def __init__(self, path: Path):
+        self.path = path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(self.connect()) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS replies (key TEXT PRIMARY KEY, value TEXT)"
+            )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS pending (paragraph_id TEXT PRIMARY KEY)"
+            )
+
+    def connect(self):
+        return sqlite3.connect(self.path, timeout=30, isolation_level=None)
+
+    def has_replies(self):
+        with closing(self.connect()) as db:
+            return db.execute("SELECT 1 FROM replies LIMIT 1").fetchone() is not None
+
+    @staticmethod
+    def key(prompt):
+        return sha256(prompt.encode()).hexdigest()
+
+    def translate(self, prompt, batch, fetch, report_units):
+        key = self.key(prompt)
+        with closing(self.connect()) as db:
+            saved = db.execute(
+                "SELECT value FROM replies WHERE key=?", (key,)
+            ).fetchone()
+        if saved and saved[0] is not None:
+            return saved[0]
+        reply = fetch(bool(saved))
+        if batch:
+            reply = batch_reply(prompt, reply)
+            report_units(sum(row["output"] is not None for row in json.loads(reply)))
+        elif not isinstance(reply, str) or not reply.strip():
+            with closing(self.connect()) as db:
+                db.execute("INSERT OR REPLACE INTO replies VALUES (?,NULL)", (key,))
+            raise ValueError("翻译服务返回了空段落")
+        else:
+            report_units(1)
+        with closing(self.connect()) as db:
+            db.execute("INSERT OR REPLACE INTO replies VALUES (?,?)", (key, reply))
+        return reply
+
+    def reconcile(self, tracking: Path):
+        report = json.loads(tracking.read_text(encoding="utf-8"))
+        total = 0
+        pending = []
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("DELETE FROM pending")
+            for kind in ("page", "cross_page", "cross_column"):
+                for group_index, group in enumerate(report[kind]):
+                    for item in group["paragraph"]:
+                        index = item["multi_paragraph_index"]
+                        # The engine assigns an index only to selected inputs.
+                        if index is None:
+                            continue
+                        total += 1
+                        attempts = item["llm_translate_trackers"]
+                        last = attempts[-1]
+                        if (item["output"] or "").strip() and last[
+                            "placeholder_full_match"
+                        ]:
+                            continue
+                        batch_key = self.key(attempts[0]["input"])
+                        paragraph_id = (
+                            f"{kind}/{group_index}/{item['multi_paragraph_id']}/{index}"
+                        )
+                        pending.append(paragraph_id)
+                        db.execute("INSERT INTO pending VALUES (?)", (paragraph_id,))
+                        # Reject only this item on replay. Native fallback will
+                        # receive it with the original layout and formula context.
+                        saved = db.execute(
+                            "SELECT value FROM replies WHERE key=?", (batch_key,)
+                        ).fetchone()
+                        if saved and saved[0]:
+                            rows = json.loads(saved[0])
+                            for row in rows:
+                                if row["id"] == index:
+                                    row["output"] = None
+                            db.execute(
+                                "UPDATE replies SET value=? WHERE key=?",
+                                (json.dumps(rows), batch_key),
+                            )
+                        if len(attempts) > 1:
+                            db.execute(
+                                "INSERT OR REPLACE INTO replies VALUES (?,NULL)",
+                                (self.key(last["input"]),),
+                            )
+        return total, pending

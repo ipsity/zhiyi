@@ -5,10 +5,10 @@
 ## 使用方法
 
 1. 解压整个 Windows x64 发布目录，双击 `知译.exe`。
-2. 在 **API 设置** 填入服务商提供的 Base URL、API Key 和模型名称。点击 **测试连接**，服务可用后点击 **保存配置**。
-3. 添加 PDF，选择输出目录，然后点击 **开始翻译**。完成后可直接打开结果或输出目录。
+2. 打开左侧 **设置**，在 **翻译接口** 填入服务商提供的 Base URL、API Key 和模型名称。点击 **测试连接**，确认可用后点击 **保存设置**。知译会在翻译时根据接口响应和限流情况自动调整发送速度。
+3. 回到 **首页**，把 PDF 拖入窗口，或点击拖放区选择文件。在 **翻译** 页确认输出目录后点击 **开始翻译**。完成后可在队列行内或首页 **最近完成** 直接打开双语版与中文版。
 
-点击 **保存配置** 会在当前 Windows 用户的注册表中存储 API 配置，API Key 以明文保存。首次翻译会将随包提供的 BabelDOC 模型和字体写入当前用户的缓存目录。
+点击 **保存设置** 会在当前 Windows 用户的注册表中存储 API 配置，API Key 以明文保存。首次翻译会校验并恢复随包的 BabelDOC 版面模型、简体中文字体、通用回退字体和其他引擎资源。
 
 ## 从源码运行
 
@@ -28,7 +28,7 @@ $env:UV_PROJECT_ENVIRONMENT = 'build/packaging-venv'
 uv run --locked --exact --no-dev --group package --python 3.12.16 python script/build_desktop.py --babeldoc-source ../babeldoc
 ```
 
-构建输出为 `dist/知译`，包括 EXE、运行环境、BabelDOC 离线资源、源码和第三方许可信息。构建时如需生成离线资源包，BabelDOC 会从上游下载并校验资源。
+构建输出为 `dist/知译`，包括 EXE、运行环境、BabelDOC 离线资源、源码和第三方许可信息。构建脚本从 BabelDOC 的离线资源包生成 `assets/offline_assets_zh.zip`，保留简体中文所需字体和完整的非字体资源。初次构建由 BabelDOC 从上游下载并校验原始资源。
 
 ## 上游项目
 
