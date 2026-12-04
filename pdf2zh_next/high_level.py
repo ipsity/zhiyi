@@ -14,6 +14,7 @@ from functools import partial
 from logging.handlers import QueueHandler
 from pathlib import Path
 
+from babeldoc.format.pdf import high_level as babeldoc_high_level
 from babeldoc.format.pdf.high_level import async_translate as babeldoc_translate
 from babeldoc.format.pdf.translation_config import TranslationConfig as BabelDOCConfig
 from babeldoc.format.pdf.translation_config import (
@@ -21,13 +22,30 @@ from babeldoc.format.pdf.translation_config import (
 )
 from babeldoc.glossary import Glossary
 from babeldoc.main import create_progress_handler
+from babeldoc.rust_run_context import (
+    create_document_run_context as _babeldoc_run_context,
+)
 from rich.logging import RichHandler
 
 from pdf2zh_next.config.model import SettingsModel
 from pdf2zh_next.desktop_assets import use_zh_font_family
 from pdf2zh_next.translator import get_term_translator
 from pdf2zh_next.translator import get_translator
+from pdf2zh_next.translator.rate_limiter.adaptive import AdaptiveLimiter
 from pdf2zh_next.utils import asynchronize
+
+
+def _shared_document_run_context(config):
+    context = _babeldoc_run_context(config)
+    if isinstance(getattr(config.translator, "admission", None), AdaptiveLimiter):
+        # BabelDOC 0.8.1 keeps the dispatcher objects in Rust. Share the
+        # executor before either dispatcher can submit work.
+        context.dispatcher_b.pool.shutdown()
+        context.dispatcher_b.pool = context.dispatcher_a.pool
+    return context
+
+
+babeldoc_high_level.create_document_run_context = _shared_document_run_context
 
 
 # Custom exception classes for structured error handling
@@ -141,8 +159,10 @@ def _translate_wrapper(
         if sys.platform == "win32":
             try:
                 import joblib.externals.loky.backend.context as _loky_ctx
+
                 if _loky_ctx.physical_cores_cache is None:
                     import os
+
                     _loky_ctx.physical_cores_cache = os.cpu_count()
                     logger.info(
                         "Pre-filled loky physical_cores_cache=%d to prevent "
@@ -159,12 +179,18 @@ def _translate_wrapper(
         if getattr(sys, "frozen", False) and settings.translation.lang_out == "zh":
             use_zh_font_family()
         config = create_babeldoc_config(settings, file)
+        admission = getattr(config.translator, "admission", None)
+        term_admission = getattr(config.term_extraction_translator, "admission", None)
 
         def cancel_recv_thread():
             try:
                 pipe_cancel_message_recv.recv()
                 logger.debug("Cancel signal received in subprocess")
                 cancel_event.set()
+                if admission is not None:
+                    admission.stop("Translation cancelled")
+                if term_admission is not None and term_admission is not admission:
+                    term_admission.stop("Translation cancelled")
                 config.cancel_translation()
             except Exception as e:
                 logger.error(f"Error in cancel_recv_thread: {e}")
@@ -176,14 +202,25 @@ def _translate_wrapper(
             async def report_activity():
                 while True:
                     await asyncio.sleep(1)
-                    admission = config.translator.client._client.admission
-                    pipe_progress_send.send({"type": "request_activity", **admission.snapshot()})
+                    pipe_progress_send.send(
+                        {"type": "request_activity", **admission.snapshot()}
+                    )
 
-            activity = asyncio.create_task(report_activity()) if settings._paragraph_report else None
+            activity = (
+                asyncio.create_task(report_activity())
+                if admission is not None and settings._paragraph_report
+                else None
+            )
             try:
                 async for event in babeldoc_translate(config):
+                    if admission is not None:
+                        admission.raise_if_stopped()
                     logger.debug(f"sub process generate event: {event}")
                     if event["type"] == "error":
+                        if activity is not None:
+                            pipe_progress_send.send(
+                                {"type": "request_activity", **admission.snapshot()}
+                            )
                         # Convert babeldoc error to structured exception
                         error_msg = str(event.get("error", "Unknown babeldoc error"))
                         error = BabeldocError(
@@ -280,6 +317,8 @@ def _translate_wrapper(
                             ]
 
                         event["token_usage"] = token_usage
+                        if admission is not None:
+                            event["request_metrics"] = admission.snapshot()
                         pipe_progress_send.send(event)
                         break
                     pipe_progress_send.send(event)
@@ -293,6 +332,10 @@ def _translate_wrapper(
                     traceback_str=tb_str,
                 )
                 try:
+                    if activity is not None and not cancel_event.is_set():
+                        pipe_progress_send.send(
+                            {"type": "request_activity", **admission.snapshot()}
+                        )
                     pipe_progress_send.send(error)
                 except Exception as pipe_err:
                     if not cancel_event.is_set():
@@ -554,6 +597,9 @@ class DesktopDocumentConfig(BabelDOCConfig):
         return super().get_working_file_path(filename)
 
 
+_DESKTOP_BATCH_LIMITS = (800, 1200, 4096)
+
+
 def create_babeldoc_config(settings: SettingsModel, file: Path) -> BabelDOCConfig:
     if not isinstance(settings, SettingsModel):
         raise ValueError(f"{type(settings)} is not SettingsModel")
@@ -561,14 +607,15 @@ def create_babeldoc_config(settings: SettingsModel, file: Path) -> BabelDOCConfi
     if translator is None:
         raise ValueError("No translator found")
 
-    if (
-        settings.translation.adaptive_concurrency
-        and settings.translation.no_auto_extract_glossary
-    ):
+    admission = getattr(translator, "admission", None)
+    if settings.translation.no_auto_extract_glossary:
         term_extraction_translator = translator
     elif (
         settings.term_extraction_engine_settings == settings.translate_engine_settings
-        and settings.translation.term_qps == settings.translation.qps
+        and (
+            admission is not None
+            or settings.translation.term_qps == settings.translation.qps
+        )
     ):
         term_extraction_translator = translator
         if recommended_qps := getattr(translator, "pdf2zh_next_recommended_qps", None):
@@ -582,7 +629,7 @@ def create_babeldoc_config(settings: SettingsModel, file: Path) -> BabelDOCConfi
                 f"Updated term pool max workers to {recommended_pool_max_workers}"
             )
     else:
-        term_extraction_translator = get_term_translator(settings)
+        term_extraction_translator = get_term_translator(settings, translator)
 
     # 设置分割策略
     split_strategy = None
@@ -604,7 +651,16 @@ def create_babeldoc_config(settings: SettingsModel, file: Path) -> BabelDOCConfi
         watermark_output_mode, BabelDOCWatermarkMode.Watermarked
     )
 
-    config_type = DesktopDocumentConfig if settings._paragraph_report else BabelDOCConfig
+    config_type = (
+        DesktopDocumentConfig if settings._paragraph_report else BabelDOCConfig
+    )
+    pool_workers = settings.translation.pool_max_workers
+    if admission is not None:
+        pool_workers = admission.maximum
+    term_admission = getattr(term_extraction_translator, "admission", None)
+    term_workers = settings.translation.term_pool_max_workers
+    if term_admission is not None:
+        term_workers = term_admission.maximum
     babeldoc_config = config_type(
         input_file=file,
         font=None,
@@ -639,7 +695,7 @@ def create_babeldoc_config(settings: SettingsModel, file: Path) -> BabelDOCConfi
         custom_system_prompt=settings.translation.custom_system_prompt,
         glossaries=_get_glossaries(settings),
         auto_enable_ocr_workaround=settings.pdf.auto_enable_ocr_workaround,
-        pool_max_workers=settings.translation.pool_max_workers,
+        pool_max_workers=pool_workers,
         auto_extract_glossary=not settings.translation.no_auto_extract_glossary,
         primary_font_family=settings.translation.primary_font_family,
         only_include_translated_page=settings.pdf.only_include_translated_page,
@@ -651,10 +707,17 @@ def create_babeldoc_config(settings: SettingsModel, file: Path) -> BabelDOCConfi
         skip_formula_offset_calculation=settings.pdf.skip_formula_offset_calculation,
         # Term extraction translator (can be different from main translator)
         term_extraction_translator=term_extraction_translator,
-        term_pool_max_workers=settings.translation.term_pool_max_workers,
+        term_pool_max_workers=term_workers,
     )
     if settings._paragraph_report:
+        from babeldoc import _rust_il
+
         babeldoc_config.paragraph_report = settings._paragraph_report
+        checkpoint = getattr(translator, "checkpoint", None)
+        if checkpoint is not None and getattr(_rust_il, "ZHIYI_PAGE_BATCHING", 0) >= 4:
+            babeldoc_config._zhiyi_batch_limits = checkpoint.batch_limits(
+                _DESKTOP_BATCH_LIMITS
+            )
     return babeldoc_config
 
 

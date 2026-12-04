@@ -10,13 +10,19 @@
 
 点击 **保存设置** 会在当前 Windows 用户的注册表中存储 API 配置，API Key 以明文保存。首次翻译会校验并恢复随包的 BabelDOC 版面模型、简体中文字体、通用回退字体和其他引擎资源。
 
+输出目录中的 `文件名.translation-stats.json` 记录每轮的请求并发、队列、回包耗时、输出 Token/s、限流与重试次数，以及最终待补译段落数。
+
 ## 从源码运行
 
-在源码目录使用 uv 和 Python 3.12.16。
+在源码目录使用 uv 和 Python 3.12.16。要从源码启用新版批次策略，先在 Visual Studio x64 开发者终端用 Rust 1.100.1 构建打过补丁的 BabelDOC wheel。
 
 ```powershell
-uv run --locked --python 3.12.16 python -m app.main
-uv run --locked pytest -q
+uv sync --locked --python 3.12.16
+& .venv/Scripts/python.exe script/build_babeldoc_wheel.py --babeldoc-source ../babeldoc
+$wheel = Get-ChildItem build/babeldoc-wheels -Filter '*.whl' | Select-Object -First 1
+uv pip install --python .venv/Scripts/python.exe --no-deps --reinstall $wheel.FullName
+uv run --no-sync python -m app.main
+uv run --no-sync pytest -q
 ```
 
 ## 构建 Windows x64 发布目录
@@ -25,7 +31,10 @@ uv run --locked pytest -q
 
 ```powershell
 $env:UV_PROJECT_ENVIRONMENT = 'build/packaging-venv'
-uv run --locked --exact --no-dev --group package --python 3.12.16 python script/build_desktop.py --babeldoc-source ../babeldoc
+uv sync --locked --exact --no-dev --group package --python 3.12.16
+$wheel = Get-ChildItem build/babeldoc-wheels -Filter '*.whl' | Select-Object -First 1
+uv pip install --python build/packaging-venv/Scripts/python.exe --no-deps --reinstall $wheel.FullName
+& build/packaging-venv/Scripts/python.exe script/build_desktop.py --babeldoc-source ../babeldoc
 ```
 
 构建输出为 `dist/知译`，包括 EXE、运行环境、BabelDOC 离线资源、源码和第三方许可信息。构建脚本从 BabelDOC 的离线资源包生成 `assets/offline_assets_zh.zip`，保留简体中文所需字体和完整的非字体资源。初次构建由 BabelDOC 从上游下载并校验原始资源。

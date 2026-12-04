@@ -72,9 +72,8 @@ class TranslationSettings(BaseModel):
     output: str | None = Field(
         default=None, description="Output directory for translated files"
     )
-    qps: int = Field(default=4, description="QPS limit for translation service")
-    adaptive_concurrency: bool = Field(
-        default=False, description="Adjust OpenAI request concurrency and pacing automatically"
+    qps: int = Field(
+        default=4, description="QPS limit for engines without adaptive admission"
     )
     ignore_cache: bool = Field(default=False, description="Ignore translation cache")
     custom_system_prompt: str | None = Field(
@@ -90,7 +89,7 @@ class TranslationSettings(BaseModel):
     )
     pool_max_workers: int | None = Field(
         default=None,
-        description="Maximum number of workers for translation pool. If not set, will use qps as the number of workers",
+        description="Worker limit for engines without adaptive admission. Defaults to qps.",
     )
     term_qps: int | None = Field(
         default=None,
@@ -196,6 +195,7 @@ class SettingsModel(BaseModel):
 
     _document_checkpoint: Path | None = None
     _paragraph_report: Path | None = None
+    _fixed_translation_concurrency: int | None = None
 
     config_file: str | None = Field(
         default=None, description="Path to the configuration file"
@@ -409,7 +409,6 @@ class SettingsModel(BaseModel):
             log.warning(
                 "After enabling automatic OCR Workaround, scan version detection will be forcibly enabled."
             )
-
 
     def parse_pages(self) -> list[tuple[int, int]] | None:
         """Parse pages string into list of page ranges"""

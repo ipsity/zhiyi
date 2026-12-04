@@ -1,24 +1,48 @@
 """Resume a desktop translation and reconcile it with BabelDOC's paragraph tracking."""
 
+import json
+import sqlite3
 from collections import Counter
 from contextlib import closing
 from hashlib import sha256
-import json
 from pathlib import Path
-import sqlite3
+
+
+def _complete_array_items(value: str) -> list:
+    """Recover the complete prefix of a JSON array cut off mid-response."""
+    if not value.startswith("["):
+        return []
+    rows = []
+    decoder = json.JSONDecoder()
+    position = 1
+    while True:
+        while position < len(value) and value[position].isspace():
+            position += 1
+        try:
+            row, position = decoder.raw_decode(value, position)
+        except ValueError:
+            return rows
+        if not isinstance(row, dict):
+            return rows
+        rows.append(row)
+        while position < len(value) and value[position].isspace():
+            position += 1
+        if position == len(value) or value[position] != ",":
+            return rows
+        position += 1
 
 
 def batch_reply(prompt, reply):
     # BabelDOC's batch protocol expects one result per input. A null output
     # requests native single-paragraph fallback without discarding valid siblings.
     items = json.loads(prompt.split("## Here is the input:\n\n", 1)[1])
+    value = reply.strip() if isinstance(reply, str) else ""
+    if value.startswith("```"):
+        value = value.split("\n", 1)[-1].removesuffix("```").strip()
     try:
-        value = reply.strip()
-        if value.startswith("```"):
-            value = value.split("\n", 1)[-1].removesuffix("```")
         rows = json.loads(value)
-    except (ValueError, AttributeError):
-        rows = []
+    except ValueError:
+        rows = _complete_array_items(value)
     if isinstance(rows, dict):
         rows = (
             [rows]
@@ -59,6 +83,9 @@ class DocumentCheckpoint:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS pending (paragraph_id TEXT PRIMARY KEY)"
             )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT)"
+            )
 
     def connect(self):
         return sqlite3.connect(self.path, timeout=30, isolation_level=None)
@@ -67,11 +94,31 @@ class DocumentCheckpoint:
         with closing(self.connect()) as db:
             return db.execute("SELECT 1 FROM replies LIMIT 1").fetchone() is not None
 
+    def batch_limits(
+        self, preferred: tuple[int, int, int] | None
+    ) -> tuple[int, int, int] | None:
+        """Keep the original grouping when resuming an existing checkpoint."""
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            saved = db.execute(
+                "SELECT value FROM metadata WHERE key='batch_token_limits'"
+            ).fetchone()
+            if saved:
+                limits = json.loads(saved[0])
+                return tuple(limits) if limits is not None else None
+            if db.execute("SELECT 1 FROM replies LIMIT 1").fetchone():
+                preferred = None
+            db.execute(
+                "INSERT INTO metadata VALUES ('batch_token_limits', ?)",
+                (json.dumps(preferred),),
+            )
+        return preferred
+
     @staticmethod
     def key(prompt):
         return sha256(prompt.encode()).hexdigest()
 
-    def translate(self, prompt, batch, fetch, report_units):
+    def translate(self, prompt, batch, fetch, report_fraction):
         key = self.key(prompt)
         with closing(self.connect()) as db:
             saved = db.execute(
@@ -82,13 +129,18 @@ class DocumentCheckpoint:
         reply = fetch(bool(saved))
         if batch:
             reply = batch_reply(prompt, reply)
-            report_units(sum(row["output"] is not None for row in json.loads(reply)))
+            rows = json.loads(reply)
+            report_fraction(
+                sum(row["output"] is not None for row in rows) / len(rows)
+                if rows
+                else 0
+            )
         elif not isinstance(reply, str) or not reply.strip():
             with closing(self.connect()) as db:
                 db.execute("INSERT OR REPLACE INTO replies VALUES (?,NULL)", (key,))
             raise ValueError("翻译服务返回了空段落")
         else:
-            report_units(1)
+            report_fraction(1)
         with closing(self.connect()) as db:
             db.execute("INSERT OR REPLACE INTO replies VALUES (?,?)", (key, reply))
         return reply
@@ -109,17 +161,21 @@ class DocumentCheckpoint:
                             continue
                         total += 1
                         attempts = item["llm_translate_trackers"]
-                        last = attempts[-1]
-                        if (item["output"] or "").strip() and last[
-                            "placeholder_full_match"
-                        ]:
+                        last = attempts[-1] if attempts else None
+                        if (
+                            last
+                            and (item["output"] or "").strip()
+                            and last["placeholder_full_match"]
+                        ):
                             continue
-                        batch_key = self.key(attempts[0]["input"])
                         paragraph_id = (
                             f"{kind}/{group_index}/{item['multi_paragraph_id']}/{index}"
                         )
                         pending.append(paragraph_id)
                         db.execute("INSERT INTO pending VALUES (?)", (paragraph_id,))
+                        if not attempts:
+                            continue
+                        batch_key = self.key(attempts[0]["input"])
                         # Reject only this item on replay. Native fallback will
                         # receive it with the original layout and formula context.
                         saved = db.execute(

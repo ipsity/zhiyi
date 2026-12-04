@@ -18,8 +18,6 @@ class QPSRateLimiter(BaseRateLimiter):
         self.lock = threading.Condition()
         # Use monotonic time to prevent issues with system time changes
         self.next_request_time = time.monotonic()
-        # A 429 pauses every worker, otherwise concurrent retries form a herd.
-        self.cooldown_until = 0.0
 
     def wait(self, _rate_limit_params: dict = None):
         """
@@ -28,21 +26,12 @@ class QPSRateLimiter(BaseRateLimiter):
         with self.lock:
             while True:
                 now = time.monotonic()
-                target = max(self.next_request_time, self.cooldown_until)
+                target = self.next_request_time
                 if target <= now:
                     # The limiter is idle or our turn has arrived.
                     self.next_request_time = now + self.min_interval
                     return
                 self.lock.wait(target - now)
-
-    def report_rate_limited(self, retry_after: float | None = None):
-        """Pause every worker after the provider rejects a request with 429."""
-        with self.lock:
-            pause = 1.0
-            if retry_after is not None and retry_after > 0:
-                pause = min(retry_after, 60.0)
-            self.cooldown_until = max(self.cooldown_until, time.monotonic() + pause)
-            self.lock.notify_all()
 
     def set_max_qps(self, max_qps: int):
         """

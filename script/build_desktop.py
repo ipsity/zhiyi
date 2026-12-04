@@ -10,6 +10,7 @@ from tempfile import NamedTemporaryFile
 from zipfile import ZIP_DEFLATED
 from zipfile import ZipFile
 
+from babeldoc import _rust_il
 from babeldoc.assets.assets import generate_offline_assets_package
 from babeldoc.assets.assets import get_offline_assets_tag
 from pdf2zh_next.desktop_assets import ZH_ASSETS_FILENAME
@@ -96,6 +97,10 @@ def main() -> None:
         or sys.version_info[:3] != (3, 12, 16)
     ):
         parser.error("Use Windows x64 and CPython 3.12.16.")
+    if getattr(_rust_il, "ZHIYI_PAGE_BATCHING", 0) != 5:
+        parser.error(
+            "Install the patched wheel built by script/build_babeldoc_wheel.py before packaging."
+        )
 
     babeldoc_source = args.babeldoc_source.resolve()
     git = shutil.which("git")
@@ -169,7 +174,12 @@ def main() -> None:
             ignore=shutil.ignore_patterns("__pycache__"),
         )
     (release_src / "script").mkdir()
-    shutil.copyfile(Path(__file__), release_src / "script" / Path(__file__).name)
+    for filename in (
+        Path(__file__).name,
+        "build_babeldoc_wheel.py",
+        "babeldoc-batching.patch",
+    ):
+        shutil.copyfile(ROOT / "script" / filename, release_src / "script" / filename)
     shutil.copytree(
         ROOT / "script" / "pyinstaller-hooks",
         release_src / "script" / "pyinstaller-hooks",

@@ -1,0 +1,390 @@
+diff --git a/rust/pipeline_stages/src/translation/llm_only.rs b/rust/pipeline_stages/src/translation/llm_only.rs
+index d004de2..24307e4 100644
+--- a/rust/pipeline_stages/src/translation/llm_only.rs
++++ b/rust/pipeline_stages/src/translation/llm_only.rs
+@@ -330,6 +330,117 @@ pub fn plan_batches(pages: &[Vec<ParagraphFacts>], min_text_length: usize) -> Ve
+     batches
+ }
+ 
++/// Pack nearby planned paragraphs into requests. Layout groups and their
++/// placeholders are prepared by the bridge before this step.
++pub fn pack_batches(
++    plans: Vec<BatchPlan>,
++    pages: &[Vec<ParagraphFacts>],
++    target_tokens: usize,
++    hard_tokens: usize,
++    mut fits_prompt: impl FnMut(&BatchPlan) -> bool,
++) -> Vec<BatchPlan> {
++    let mut paragraphs: Vec<_> = plans.into_iter().flat_map(|plan| plan.paragraphs).collect();
++    paragraphs.sort_by_key(|id| (id.page, id.index));
++    let mut packed: Vec<BatchPlan> = Vec::new();
++    for id in paragraphs {
++        let item = &pages[id.page][id.index];
++        let tokens = count_tokens(item.unicode.as_deref().unwrap_or_default());
++        if let Some(previous) = packed.last_mut()
++            && previous.token_count < target_tokens
++            && previous.token_count + tokens <= hard_tokens
++        {
++            let last = previous.paragraphs.last().unwrap();
++            // Layout roles remain per item in the request and in the output
++            // tracker. They are distinct from a section or page gap.
++            let continuous = id.page - last.page <= 1
++                && (last.page..=id.page).all(|page| {
++                    let start = if page == last.page { last.index + 1 } else { 0 };
++                    let end = if page == id.page { id.index + 1 } else { pages[page].len() };
++                    pages[page][start..end].iter().all(|paragraph| !paragraph.title)
++                });
++            if continuous {
++                let mut candidate = previous.clone();
++                candidate.paragraphs.push(id);
++                candidate.token_count += tokens;
++                if fits_prompt(&candidate) {
++                    *previous = candidate;
++                    continue;
++                }
++            }
++        }
++        packed.push(BatchPlan {
++            kind: GroupKind::Page,
++            id: packed.len() + 1,
++            paragraphs: vec![id],
++            token_count: tokens,
++        });
++    }
++    packed
++}
++
++#[cfg(test)]
++mod page_batch_tests {
++    use super::*;
++
++    fn body() -> ParagraphFacts {
++        ParagraphFacts {
++            layout_label: Some("text".into()),
++            unicode: Some(" sample".repeat(110)),
++            ..Default::default()
++        }
++    }
++
++    fn batch(page: usize, index: usize, kind: GroupKind) -> BatchPlan {
++        BatchPlan {
++            kind,
++            id: index + 1,
++            paragraphs: vec![ParagraphId { page, index }],
++            token_count: 110,
++        }
++    }
++
++    #[test]
++    fn packs_mixed_groups_across_pages_but_stops_at_headings() {
++        let mut page = vec![body(); 5];
++        page[2].title = true;
++        let pages = vec![page, vec![body()]];
++        let plans = vec![
++            batch(0, 0, GroupKind::CrossPage),
++            batch(0, 1, GroupKind::CrossColumn),
++            batch(0, 2, GroupKind::Page),
++            batch(0, 3, GroupKind::Page),
++            batch(0, 4, GroupKind::Page),
++            batch(1, 0, GroupKind::Page),
++        ];
++        let merged = pack_batches(plans.clone(), &pages, 420, 500, |_| true);
++        assert_eq!(merged.len(), 2);
++        assert_eq!(merged[0].paragraphs, [plans[0].paragraphs[0], plans[1].paragraphs[0]]);
++        assert_eq!(merged[1].paragraphs, [plans[2].paragraphs[0], plans[3].paragraphs[0], plans[4].paragraphs[0], plans[5].paragraphs[0]]);
++    }
++
++    #[test]
++    fn decline_merge_when_any_budget_is_exhausted() {
++        let pages = vec![vec![body(); 2]];
++        let plans = vec![batch(0, 0, GroupKind::Page), batch(0, 1, GroupKind::Page)];
++        assert_eq!(pack_batches(plans.clone(), &pages, 100, 420, |_| true).len(), 2);
++        assert_eq!(pack_batches(plans.clone(), &pages, 420, 200, |_| true).len(), 2);
++        assert_eq!(pack_batches(plans, &pages, 420, 500, |_| false).len(), 2);
++    }
++
++    #[test]
++    fn short_items_are_not_split_at_a_fixed_paragraph_count() {
++        let count = 20;
++        let pages = vec![vec![ParagraphFacts {
++            unicode: Some("short".into()),
++            ..body()
++        }; count]];
++        let plans = (0..count).map(|index| batch(0, index, GroupKind::Page)).collect();
++        let packed = pack_batches(plans, &pages, 800, 1200, |_| true);
++        assert_eq!(packed.len(), 1);
++        assert_eq!(packed[0].paragraphs.len(), count);
++    }
++}
++
+ pub fn batch_json(
+     values: &[(String, Option<String>, Option<String>)],
+     formula_hints: bool,
+diff --git a/rust/py_bridge/src/lib.rs b/rust/py_bridge/src/lib.rs
+index 8980450..e186305 100644
+--- a/rust/py_bridge/src/lib.rs
++++ b/rust/py_bridge/src/lib.rs
+@@ -22,6 +22,7 @@ pub mod writer;
+ 
+ #[pymodule]
+ fn _rust_il(module: &Bound<'_, PyModule>) -> PyResult<()> {
++    module.add("ZHIYI_PAGE_BATCHING", 5)?;
+     module.add(
+         "ParserResourceLimitError",
+         module
+diff --git a/rust/py_bridge/src/translation/llm_only.rs b/rust/py_bridge/src/translation/llm_only.rs
+index 822cc61..69323d9 100644
+--- a/rust/py_bridge/src/translation/llm_only.rs
++++ b/rust/py_bridge/src/translation/llm_only.rs
+@@ -47,7 +47,6 @@ struct Work {
+     inputs: Vec<String>,
+     prepare_error: Option<String>,
+     admitted: Arc<AtomicBool>,
+-    tracker_group: usize,
+     skipped_count: usize,
+ }
+ 
+@@ -398,10 +397,31 @@ pub fn process(
+     for job in jobs {
+         by_id.insert((job.page, job.paragraph), job);
+     }
+-    let mut works = Vec::new();
++    // Build the original render/repair tracking groups before combining HTTP
++    // requests. The translated index is local to the resulting request.
+     let mut tracking = stage::DocumentTracking::new(&page_lengths);
+     let mut kind_offsets = HashMap::<stage::GroupKind, usize>::new();
+-    for batch in plans {
++    let mut tracker_positions = HashMap::new();
++    for plan in &plans {
++        let group = if plan.kind == stage::GroupKind::Page {
++            0
++        } else {
++            let offset = kind_offsets.entry(plan.kind).or_default();
++            let group = *offset;
++            *offset += 1;
++            tracking.new_group(plan.kind, plan.paragraphs.len());
++            group
++        };
++        for (index, id) in plan.paragraphs.iter().enumerate() {
++            let position = if plan.kind == stage::GroupKind::Page {
++                (plan.kind, id.page, id.index)
++            } else {
++                (plan.kind, group, index)
++            };
++            tracker_positions.insert(*id, position);
++        }
++    }
++    let build_work = |batch: stage::BatchPlan| {
+         let work_jobs = batch
+             .paragraphs
+             .iter()
+@@ -460,19 +480,7 @@ pub fn process(
+         );
+         let title_context = title_value.cloned();
+         let local_title_context = local_title_value.cloned();
+-        let group = if batch.kind == stage::GroupKind::Page {
+-            batch.paragraphs.first().map_or(0, |id| id.page)
+-        } else {
+-            let offset = kind_offsets.entry(batch.kind).or_default();
+-            let result = *offset;
+-            *offset += 1;
+-            result
+-        };
+-        if batch.kind != stage::GroupKind::Page {
+-            tracking.new_group(batch.kind, batch.paragraphs.len());
+-        }
+-        let admitted = Arc::new(AtomicBool::new(false));
+-        works.push(Work {
++        Work {
+             batch,
+             jobs: work_jobs,
+             prompt,
+@@ -480,53 +488,98 @@ pub fn process(
+             local_title_context,
+             inputs,
+             prepare_error,
+-            admitted,
+-            tracker_group: group,
++            admitted: Arc::new(AtomicBool::new(false)),
+             skipped_count,
+-        });
+-    }
+-    let mut schedule = Vec::new();
+-    schedule.push(ScheduledWork::Checkpoint); // process_cross_page_paragraph entry
+-    schedule.extend(
+-        works
+-            .iter()
+-            .filter(|work| work.batch.kind == stage::GroupKind::CrossPage)
+-            .cloned()
+-            .map(ScheduledWork::Batch),
+-    );
+-    for page in 0..page_lengths.len() {
+-        schedule.push(ScheduledWork::Checkpoint); // process_cross_column_paragraph entry
+-        schedule.extend(
+-            works
+-                .iter()
+-                .filter(|work| {
+-                    work.batch.kind == stage::GroupKind::CrossColumn
+-                        && work
+-                            .batch
+-                            .paragraphs
+-                            .first()
+-                            .is_some_and(|id| id.page == page)
++        }
++    };
++    let limits = config
++        .getattr("_zhiyi_batch_limits")
++        .ok()
++        .and_then(|v| v.extract::<(usize, usize, usize)>().ok());
++    let fits_request_budget = |work: &Work, hard_tokens, context_tokens| {
++        let input = work.inputs.iter().map(|text| count_tokens(text)).sum::<usize>();
++        let output_reserve = (2 * input + 32 * work.inputs.len()).max(256);
++        input <= hard_tokens && count_tokens(&work.prompt) + 64 + output_reserve <= context_tokens
++    };
++    let plans = if let Some((target_tokens, hard_tokens, context_tokens)) = limits {
++        stage::pack_batches(plans, &facts, target_tokens, hard_tokens, |batch| {
++            let candidate = build_work(batch.clone());
++            let same_section = candidate.jobs.first().is_some_and(|first| {
++                candidate.jobs.iter().all(|job| {
++                    job.local_title.as_ref().map(|(id, _)| id)
++                        == first.local_title.as_ref().map(|(id, _)| id)
++                        && job.vertical == first.vertical
+                 })
+-                .cloned()
+-                .map(ScheduledWork::Batch),
+-        );
+-    }
+-    for page in 0..page_lengths.len() {
+-        schedule.push(ScheduledWork::Checkpoint); // process_page entry
++            });
++            same_section
++                && candidate.prepare_error.is_none()
++                && candidate.inputs.len() == candidate.jobs.len()
++                && fits_request_budget(&candidate, hard_tokens, context_tokens)
++        })
++    } else {
++        plans
++    };
++    let works: Vec<_> = plans.into_iter().map(|batch| {
++        let mut work = build_work(batch);
++        if let Some((_, hard_tokens, context_tokens)) = limits
++            && work.prepare_error.is_none()
++            && !work.inputs.is_empty()
++            && !fits_request_budget(&work, hard_tokens, context_tokens)
++        {
++            // Keep the paragraph intact and let the existing single-paragraph
++            // path translate it without the batch envelope.
++            work.prepare_error = Some("Paragraph exceeds the batch token budget".into());
++        }
++        work
++    }).collect();
++    let mut schedule = Vec::new();
++    if limits.is_some() {
++        schedule.extend(works.iter().cloned().flat_map(|work| {
++            [ScheduledWork::Checkpoint, ScheduledWork::Batch(work)]
++        }));
++    } else {
++        schedule.push(ScheduledWork::Checkpoint); // process_cross_page_paragraph entry
+         schedule.extend(
+             works
+                 .iter()
+-                .filter(|work| {
+-                    work.batch.kind == stage::GroupKind::Page
+-                        && work
+-                            .batch
+-                            .paragraphs
+-                            .first()
+-                            .is_some_and(|id| id.page == page)
+-                })
++                .filter(|work| work.batch.kind == stage::GroupKind::CrossPage)
+                 .cloned()
+                 .map(ScheduledWork::Batch),
+         );
++        for page in 0..page_lengths.len() {
++            schedule.push(ScheduledWork::Checkpoint); // process_cross_column_paragraph entry
++            schedule.extend(
++                works
++                    .iter()
++                    .filter(|work| {
++                        work.batch.kind == stage::GroupKind::CrossColumn
++                            && work
++                                .batch
++                                .paragraphs
++                                .first()
++                                .is_some_and(|id| id.page == page)
++                    })
++                    .cloned()
++                    .map(ScheduledWork::Batch),
++            );
++        }
++        for page in 0..page_lengths.len() {
++            schedule.push(ScheduledWork::Checkpoint); // process_page entry
++            schedule.extend(
++                works
++                    .iter()
++                    .filter(|work| {
++                        work.batch.kind == stage::GroupKind::Page
++                            && work
++                                .batch
++                                .paragraphs
++                                .first()
++                                .is_some_and(|id| id.page == page)
++                    })
++                    .cloned()
++                    .map(ScheduledWork::Batch),
++            );
++        }
+     }
+     let planned = works
+         .iter()
+@@ -752,7 +805,6 @@ pub fn process(
+                         parsed.processed + if outer_error { inputs.len() } else { 0 },
+                         Ordering::Relaxed,
+                     );
+-                    let group_index = work.tracker_group;
+                     let mut item_outputs = Vec::new();
+                     for item in parsed.items {
+                         item_outputs.push((item.id, item.output));
+@@ -765,7 +817,8 @@ pub fn process(
+                         parsed.fallback_indices
+                     };
+                     let mut input_position = 0usize;
+-                    for (tracker_index, id) in work.batch.paragraphs.iter().enumerate() {
++                    for id in &work.batch.paragraphs {
++                        let (tracker_kind, tracker_group, tracker_index) = tracker_positions[id];
+                         let Some(job) = work
+                             .jobs
+                             .iter()
+@@ -782,16 +835,16 @@ pub fn process(
+                             continue;
+                         };
+                         if input.text.chars().count() < min_length {
+-                            let slot = match work.batch.kind {
++                            let slot = match tracker_kind {
+                                 stage::GroupKind::Page => {
+                                     &mut result_tracking.page[id.page].paragraph[id.index]
+                                 }
+                                 stage::GroupKind::CrossPage => {
+-                                    &mut result_tracking.cross_page[work.tracker_group].paragraph
++                                    &mut result_tracking.cross_page[tracker_group].paragraph
+                                         [tracker_index]
+                                 }
+                                 stage::GroupKind::CrossColumn => {
+-                                    &mut result_tracking.cross_column[work.tracker_group].paragraph
++                                    &mut result_tracking.cross_column[tracker_group].paragraph
+                                         [tracker_index]
+                                 }
+                             };
+@@ -804,12 +857,6 @@ pub fn process(
+                         }
+                         let pos = input_position;
+                         input_position += 1;
+-                        let (tracker_kind, tracker_group) =
+-                            if work.batch.kind == stage::GroupKind::Page {
+-                                (work.batch.kind, id.page)
+-                            } else {
+-                                (work.batch.kind, group_index)
+-                            };
+                         let slot = match tracker_kind {
+                             stage::GroupKind::Page => {
+                                 &mut result_tracking.page[tracker_group].paragraph[id.index]

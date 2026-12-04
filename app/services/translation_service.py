@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
+import logging
+import time
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 from pathlib import Path
@@ -16,9 +19,12 @@ from openai import AsyncOpenAI
 from pdf2zh_next.config.model import SettingsModel
 from pdf2zh_next.config.model import TranslationSettings
 from pdf2zh_next.config.translate_engine_model import OpenAICompatibleSettings
-from pdf2zh_next.high_level import do_translate_async_stream
 from pdf2zh_next.const import DEFAULT_CONFIG_DIR
+from pdf2zh_next.high_level import do_translate_async_stream
 from pdf2zh_next.translator.document_checkpoint import DocumentCheckpoint
+from pdf2zh_next.translator.rate_limiter.adaptive import MAX_ADAPTIVE_REQUESTS
+
+logger = logging.getLogger(__name__)
 
 
 def _checkpoint_path(pdf_file, settings):
@@ -29,13 +35,30 @@ def _checkpoint_path(pdf_file, settings):
             exclude={"openai_api_key", "openai_compatible_api_key"}
         ).encode()
     )
-    fingerprint.update(
-        settings.translation.model_dump_json(exclude={"output"}).encode()
-    )
+    fingerprint.update(_checkpoint_options(settings.translation).encode())
     return DEFAULT_CONFIG_DIR / "checkpoints" / (fingerprint.hexdigest() + ".sqlite3")
 
 
+def _checkpoint_options(translation):
+    # Preserve the on-disk key used before capacity became internal.
+    legacy_options = {}
+    for key, value in translation.model_dump(mode="json", exclude={"output"}).items():
+        if key == "qps":
+            legacy_options.update(qps=4, adaptive_concurrency=True)
+        else:
+            legacy_options[key] = None if key == "pool_max_workers" else value
+    return json.dumps(legacy_options, ensure_ascii=False, separators=(",", ":"))
+
+
 class TranslationService:
+    def __init__(self, *, fixed_concurrency: int | None = None) -> None:
+        if (
+            fixed_concurrency is not None
+            and not 1 <= fixed_concurrency <= MAX_ADAPTIVE_REQUESTS
+        ):
+            raise ValueError("Concurrency must be between 1 and 32")
+        self._fixed_concurrency = fixed_concurrency
+
     def validate_api_settings(self, api: ApiSettings) -> OpenAICompatibleSettings:
         if not api.base_url.strip() or not api.api_key.strip() or not api.model.strip():
             raise ValueError("请填写 Base URL、API Key 和模型名称。")
@@ -102,12 +125,14 @@ class TranslationService:
                 lang_out="zh",
                 output=str(output_directory),
                 no_auto_extract_glossary=True,
-                adaptive_concurrency=True,
             ),
         )
+        settings._fixed_translation_concurrency = self._fixed_concurrency
         settings.validate_settings()
 
         for pdf_file in files:
+            run_metrics = []
+            started = time.monotonic()
             yield {"type": "file_start", "source_file": str(pdf_file)}
             settings.translation.output = str(output_directory)
             settings._document_checkpoint = await asyncio.to_thread(
@@ -121,26 +146,72 @@ class TranslationService:
                 partial = None
                 for attempt in range(2):
                     finish = None
+                    latest = {}
                     settings._paragraph_report.unlink(missing_ok=True)
-                    async with aclosing(
-                        do_translate_async_stream(settings, pdf_file)
-                    ) as stream:
-                        async for event in stream:
-                            if event["type"] == "finish":
-                                finish = event
-                                break
-                            if event["type"] == "error" and partial:
-                                break
-                            yield {**event, "source_file": str(pdf_file)}
-                            if event["type"] == "error":
-                                return
+                    try:
+                        async with aclosing(
+                            do_translate_async_stream(settings, pdf_file)
+                        ) as stream:
+                            async for event in stream:
+                                kind = event["type"]
+                                if kind == "request_activity":
+                                    latest = {
+                                        key: value
+                                        for key, value in event.items()
+                                        if key != "type"
+                                    }
+                                if kind == "finish":
+                                    finish = event
+                                    break
+                                if kind == "error":
+                                    run_metrics.append(latest)
+                                    if partial:
+                                        break
+                                    event["stats"] = await self._record_metrics(
+                                        output_directory,
+                                        pdf_file,
+                                        started,
+                                        None,
+                                        None,
+                                        run_metrics,
+                                        status="error",
+                                    )
+                                yield {**event, "source_file": str(pdf_file)}
+                                if kind == "error":
+                                    return
+                    except asyncio.CancelledError:
+                        await self._record_metrics(
+                            output_directory,
+                            pdf_file,
+                            started,
+                            None,
+                            None,
+                            [*run_metrics, latest],
+                            status="cancelled",
+                        )
+                        raise
                     if finish is None and partial:
+                        partial["stats"] = await self._record_metrics(
+                            output_directory,
+                            pdf_file,
+                            started,
+                            partial["total"],
+                            partial["pending"],
+                            run_metrics,
+                            status="partial",
+                        )
                         yield partial
                         break
                     if finish is None or not settings._paragraph_report.is_file():
                         raise RuntimeError(f"{pdf_file.name} 缺少段落核对结果。")
                     total, pending = await asyncio.to_thread(
                         checkpoint.reconcile, settings._paragraph_report
+                    )
+                    run_metrics.append(
+                        {
+                            **finish.get("request_metrics", {}),
+                            "pending_paragraphs": len(pending),
+                        }
                     )
                     result = finish["translate_result"]
                     paths = [Path(result.dual_pdf_path), Path(result.mono_pdf_path)]
@@ -158,6 +229,7 @@ class TranslationService:
                         ("no_watermark_dual_pdf_path", "no_watermark_mono_pdf_path"),
                         paths,
                         outputs,
+                        strict=True,
                     ):
                         if getattr(result, alias, None) == original:
                             setattr(result, alias, published)
@@ -172,5 +244,34 @@ class TranslationService:
                         partial = outcome
                         yield {**outcome, "type": "repair"}
                         continue
+                    outcome["stats"] = await self._record_metrics(
+                        output_directory,
+                        pdf_file,
+                        started,
+                        total,
+                        len(pending),
+                        run_metrics,
+                        status=outcome["type"],
+                    )
                     yield outcome
                     break
+
+    async def _record_metrics(
+        self, output, source, started, total, pending, passes, *, status
+    ):
+        stats = {
+            "status": status,
+            "seconds": round(time.monotonic() - started, 3),
+            "fixed_concurrency": self._fixed_concurrency,
+            "paragraphs": total,
+            "failed_paragraphs": pending,
+            "passes": passes,
+        }
+        path = output / f"{source.stem}.translation-stats.json"
+        try:
+            await asyncio.to_thread(
+                path.write_text, json.dumps(stats, indent=2), encoding="utf-8"
+            )
+        except OSError:
+            logger.warning("Could not write translation metrics", exc_info=True)
+        return stats

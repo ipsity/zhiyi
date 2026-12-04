@@ -1,11 +1,9 @@
 import logging
 import random
 import time
-from contextlib import nullcontext
 from contextvars import ContextVar
 from email.utils import parsedate_to_datetime
 from math import isfinite
-from threading import BoundedSemaphore
 
 import httpx
 import openai
@@ -14,9 +12,9 @@ from pdf2zh_next.config.model import SettingsModel
 from pdf2zh_next.translator.base_rate_limiter import BaseRateLimiter
 from pdf2zh_next.translator.base_translator import BaseTranslator
 from pdf2zh_next.translator.document_checkpoint import DocumentCheckpoint
+from pdf2zh_next.translator.document_checkpoint import batch_reply
 from pdf2zh_next.translator.rate_limiter.adaptive import MAX_ADAPTIVE_REQUESTS
 from pdf2zh_next.translator.rate_limiter.adaptive import AdaptiveLimiter
-from pdf2zh_next.translator.rate_limiter.qps_rate_limiter import QPSRateLimiter
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +23,7 @@ _network_seconds = ContextVar("translation_network_seconds", default=0.0)
 # False selects transport-level feedback; a desktop call supplies its usable
 # item count once the batch response has been decoded.
 _delivery = ContextVar("translation_delivery", default=False)
+_token_feedback = ContextVar("translation_token_feedback", default=(0, False))
 _RETRY_BUDGET_SECONDS = 240.0
 _RETRYABLE_STATUS_CODES = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
 
@@ -32,46 +31,35 @@ _RETRYABLE_STATUS_CODES = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
 class TranslationHTTPClient(httpx.Client):
     """Share admission across BabelDOC pools and OpenAI SDK retry attempts."""
 
-    def __init__(
-        self, workers: int | None, limiter: QPSRateLimiter | None, *, adaptive: bool = False
-    ):
+    def __init__(self, admission: AdaptiveLimiter):
         super().__init__(
-            limits=httpx.Limits(max_connections=None, max_keepalive_connections=workers)
+            limits=httpx.Limits(
+                max_connections=None, max_keepalive_connections=admission.maximum
+            )
         )
-        self.slots = (
-            BoundedSemaphore(workers) if workers and workers > 0 else nullcontext()
-        )
-        self.limiter = limiter
-        self.admission = (
-            AdaptiveLimiter(min(MAX_ADAPTIVE_REQUESTS, workers or MAX_ADAPTIVE_REQUESTS),
-                            limiter.max_qps if isinstance(limiter, QPSRateLimiter) else None)
-            if adaptive
-            else None
-        )
+        self.admission = admission
 
     def send(self, request: httpx.Request, **kwargs) -> httpx.Response:
-        if self.admission is not None:
-            admission = self.admission.acquire()
-            response = None
-            try:
-                response = self._send_attempt(request, **kwargs)
-                return response
-            finally:
-                status = response.status_code if response is not None else None
-                deferred = _delivery.get() is not False
-                sample = self.admission.release(
-                    admission,
-                    status=status,
-                    retry_after=_retry_after(response.headers) if status == 429 else None,
-                    defer_success=deferred,
-                )
-                if deferred:
-                    _delivery.set(sample)
-        # Acquire concurrency first so waiting workers cannot bank QPS permits.
-        with self.slots:
-            if self.limiter is not None:
-                self.limiter.wait()
-            return self._send_attempt(request, **kwargs)
+        admission = self.admission.acquire()
+        response = None
+        try:
+            response = self._send_attempt(request, **kwargs)
+            if reason := _terminal_response(response):
+                self.admission.stop(reason)
+            return response
+        finally:
+            status = response.status_code if response is not None else None
+            deferred = _delivery.get() is not False
+            sample = self.admission.release(
+                admission,
+                status=status,
+                retry_after=_retry_after(response.headers)
+                if status in _RETRYABLE_STATUS_CODES
+                else None,
+                defer_success=deferred,
+            )
+            if deferred:
+                _delivery.set(sample)
 
     def _send_attempt(self, request, **kwargs):
         started = time.monotonic()
@@ -90,13 +78,47 @@ def _is_retryable(error: Exception) -> bool:
             openai.RateLimitError,
             openai.APITimeoutError,
             openai.APIConnectionError,
-            openai.InternalServerError,
         ),
     ):
         return True
     return (
         isinstance(error, openai.APIStatusError)
         and error.status_code in _RETRYABLE_STATUS_CODES
+    )
+
+
+def _terminal_response(response: httpx.Response) -> str | None:
+    messages = {
+        401: "API Key 无效，请检查密钥。",
+        403: "服务拒绝访问，请检查 API Key 的权限。",
+        404: "找不到接口或模型，请检查 Base URL 和模型名称。",
+    }
+    if response.status_code == 429:
+        try:
+            error = response.json().get("error")
+            if isinstance(error, dict) and error.get("code") == "insufficient_quota":
+                return "API 额度不足，请检查账户额度。"
+        except (AttributeError, ValueError):
+            pass
+    return messages.get(response.status_code)
+
+
+def _completion_tokens(usage, text: str) -> tuple[int, bool]:
+    tokens = getattr(usage, "completion_tokens", None)
+    if not tokens:
+        total = getattr(usage, "total_tokens", None)
+        prompt = getattr(usage, "prompt_tokens", None)
+        if isinstance(total, int) and isinstance(prompt, int):
+            tokens = total - prompt
+    if isinstance(tokens, int) and tokens > 0:
+        return tokens, False
+    # Offline fallback for compatible APIs without Usage. CJK characters
+    # generally need more tokens than the same number of ASCII characters.
+    ascii_chars = sum(c.isascii() for c in text)
+    return (
+        (max(1, (ascii_chars + 3) // 4 + len(text) - ascii_chars), True)
+        if text
+        else (0, True)
     )
 
 
@@ -134,27 +156,26 @@ def _retry_delay(error: Exception, attempt: int) -> float:
 class OpenAITranslator(BaseTranslator):
     # https://github.com/openai/openai-python
     name = "openai"
+    rate_limit_at_transport = True
 
     def __init__(
         self,
         settings: SettingsModel,
-        rate_limiter: BaseRateLimiter,
+        rate_limiter: BaseRateLimiter | None,
+        *,
+        admission: AdaptiveLimiter | None = None,
     ):
         super().__init__(settings, rate_limiter)
-        self._adaptive = settings.translation.adaptive_concurrency
-        http_limiter = (
-            rate_limiter
-            if isinstance(rate_limiter, QPSRateLimiter)
+        fixed = settings._fixed_translation_concurrency
+        self.admission = admission or AdaptiveLimiter(
+            fixed or MAX_ADAPTIVE_REQUESTS,
+            fixed=fixed is not None,
+        )
+        self.checkpoint = (
+            DocumentCheckpoint(settings._document_checkpoint)
+            if settings._document_checkpoint
             else None
         )
-        self.rate_limit_at_transport = self._adaptive or http_limiter is not None
-        self.checkpoint = (
-            DocumentCheckpoint(settings._document_checkpoint) if settings._document_checkpoint else None
-        )
-        if self._adaptive and self.checkpoint is not None:
-            # Desktop sessions use automatic pacing. The CLI keeps its QPS setting.
-            http_limiter = None
-        self._cooldown_limiter = http_limiter
         self.timeout = settings.translate_engine_settings.openai_timeout
         self.client = openai.OpenAI(
             base_url=settings.translate_engine_settings.openai_base_url,
@@ -166,9 +187,7 @@ class OpenAITranslator(BaseTranslator):
             ),
             # Transient failures are retried below with a shared 429 cooldown.
             max_retries=0,
-            http_client=TranslationHTTPClient(
-                settings.translation.pool_max_workers, http_limiter, adaptive=self._adaptive
-            ),
+            http_client=TranslationHTTPClient(self.admission),
         )
         self.options = {}
         self.temperature = settings.translate_engine_settings.openai_temperature
@@ -229,54 +248,81 @@ class OpenAITranslator(BaseTranslator):
         except Exception as e:
             logger.error(f"Error getting token usage: {e}")
 
-    def _request(self, messages, options) -> str:
-        response = self.client.chat.completions.create(
-            model=self.model,
-            **options,
-            messages=messages,
-        )
-        self._record_usage(response)
-        message = response.choices[0].message.content.strip()
-        return self._remove_cot_content(message)
+    def _request(self, messages, options, *, batch: bool = False) -> str:
+        standalone = _delivery.get() is False
+        delivery_token = _delivery.set(None) if standalone else None
+        try:
+            response = self.client.chat.completions.create(
+                model=self.model,
+                **options,
+                messages=messages,
+            )
+            self._record_usage(response)
+            choice = response.choices[0]
+            message = self._remove_cot_content((choice.message.content or "").strip())
+            truncated = getattr(choice, "finish_reason", None) == "length"
+            if truncated:
+                self.admission.count_truncation()
+            tokens, estimated = _completion_tokens(
+                getattr(response, "usage", None), message
+            )
+            if standalone:
+                self.admission.record_result(
+                    _delivery.get(),
+                    tokens,
+                    estimated=estimated,
+                    accepted=float(bool(message) and not truncated),
+                )
+            else:
+                _token_feedback.set((tokens, estimated))
+            if truncated and not batch:
+                raise ValueError("翻译服务返回了截断的单段译文")
+            if truncated and standalone:
+                return batch_reply(messages[-1]["content"], message)
+            return message
+        finally:
+            if delivery_token is not None:
+                _delivery.reset(delivery_token)
 
-    def _call_with_retry(self, call):
+    def _call_with_retry(
+        self,
+        call,
+        *,
+        attempts: int = _MAX_ATTEMPTS,
+        network_budget: float = _RETRY_BUDGET_SECONDS,
+    ):
         _network_seconds.set(0.0)
         attempt = 0
         while True:
             attempt += 1
+            self.admission.raise_if_stopped()
             try:
                 return call()
             except Exception as error:
+                self.admission.raise_if_stopped()
                 if (
-                    attempt >= _MAX_ATTEMPTS
+                    attempt >= attempts
                     or not _is_retryable(error)
-                    or _network_seconds.get() >= _RETRY_BUDGET_SECONDS
+                    or _network_seconds.get() >= network_budget
                 ):
                     raise
                 delay = _retry_delay(error, attempt)
-                if self._adaptive and isinstance(error, openai.RateLimitError):
-                    # The transport already closed admission before waking waiters.
-                    continue
-                limiter = self._cooldown_limiter
-                if limiter is not None and isinstance(error, openai.RateLimitError):
-                    # The transport gate pauses every worker for this delay.
-                    limiter.report_rate_limited(delay)
-                    logger.warning(
-                        "Rate limited (attempt %d/%d); pausing all workers for %.2fs",
-                        attempt,
-                        _MAX_ATTEMPTS,
-                        delay,
-                    )
+                self.admission.count_retry()
+                if isinstance(error, openai.RateLimitError) or (
+                    isinstance(error, openai.APIStatusError)
+                    and error.status_code in (408, 500, 502, 503, 504)
+                    and _retry_after(error.response.headers) is not None
+                ):
+                    # The shared transport gate has already registered the cooldown.
                     continue
                 logger.warning(
-                    "Translation request failed (attempt %d/%d), "
-                    "retrying in %.2fs: %s",
+                    "Translation request failed (attempt %d/%d), retrying in %.2fs: %s",
                     attempt,
-                    _MAX_ATTEMPTS,
+                    attempts,
                     delay,
-                    error,
+                    type(error).__name__,
                 )
-                time.sleep(delay)
+                self.admission.wait_for_retry(delay)
 
     def do_translate(self, text, rate_limit_params: dict = None) -> str:
         options = self.options.copy()
@@ -286,20 +332,16 @@ class OpenAITranslator(BaseTranslator):
             and rate_limit_params.get("request_json_mode", False)
         ):
             options["response_format"] = {"type": "json_object"}
-        return self._call_with_retry(
-            lambda: self._request(self.prompt(text), options)
-        )
+        return self._call_with_retry(lambda: self._request(self.prompt(text), options))
 
     def do_llm_translate(self, text, rate_limit_params: dict = None):
         if text is None:
             return None
         options = self.options.copy()
-        if (
-            self.enable_json_mode
-            and rate_limit_params
-            and rate_limit_params.get("request_json_mode", False)
-        ):
+        batch = bool((rate_limit_params or {}).get("request_json_mode"))
+        if self.enable_json_mode and batch:
             options["response_format"] = {"type": "json_object"}
+
         def send():
             return self._request(
                 [
@@ -309,17 +351,24 @@ class OpenAITranslator(BaseTranslator):
                     },
                 ],
                 options,
+                batch=batch,
             )
 
-        # Native batch and single-item pools handle the first pass. Failed
-        # singles are retried from their checkpoints after the other jobs drain.
-        return send() if self.checkpoint else self._call_with_retry(send)
+        if self.checkpoint is None:
+            return self._call_with_retry(send)
+        if batch:
+            # Retry a quick transient failure once. If a whole batch has already
+            # taken a long time, let BabelDOC retry its individual paragraphs.
+            return self._call_with_retry(send, attempts=2, network_budget=20)
+        self.admission.count_fallback()
+        return self._call_with_retry(send, attempts=3)
 
     def llm_translate(self, text, ignore_cache=False, rate_limit_params=None):
         fetch = super().llm_translate
         if self.checkpoint is None or text is None:
             return fetch(text, ignore_cache, rate_limit_params)
         batch = bool((rate_limit_params or {}).get("request_json_mode"))
+
         def fetch_reply(rejected):
             try:
                 return fetch(text, ignore_cache or rejected, rate_limit_params)
@@ -330,12 +379,23 @@ class OpenAITranslator(BaseTranslator):
                     return "[]"
                 raise
 
-        admission = self.client._client.admission
+        admission = self.admission
         token = _delivery.set(None)
+        token_info = _token_feedback.set((0, False))
+
+        def report(accepted):
+            tokens, estimated = _token_feedback.get()
+            admission.record_result(
+                _delivery.get(), tokens, estimated=estimated, accepted=accepted
+            )
+
         try:
             return self.checkpoint.translate(
-                text, batch, fetch_reply,
-                lambda units: admission.record_result(_delivery.get(), units),
+                text,
+                batch,
+                fetch_reply,
+                report,
             )
         finally:
+            _token_feedback.reset(token_info)
             _delivery.reset(token)
