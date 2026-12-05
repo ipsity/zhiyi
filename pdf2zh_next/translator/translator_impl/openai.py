@@ -414,14 +414,14 @@ class OpenAITranslator(BaseTranslator):
             truncated = getattr(choice, "finish_reason", None) == "length"
             if truncated:
                 self.admission.count_truncation(batch=batch)
+            if batch:
+                self.admission.record_batch_reply_diagnostics(
+                    batch_reply_diagnostics(messages[-1]["content"], message)
+                )
             tokens, estimated = _completion_tokens(
                 getattr(response, "usage", None), message
             )
             if standalone:
-                if batch:
-                    self.admission.record_batch_reply_diagnostics(
-                        batch_reply_diagnostics(messages[-1]["content"], message)
-                    )
                 accepted = float(bool(message.strip()) and not truncated)
                 useful = round(source_tokens * accepted)
                 if batch:
@@ -442,10 +442,6 @@ class OpenAITranslator(BaseTranslator):
             if truncated and not batch:
                 raise TruncatedTranslationError("翻译服务返回了截断的单段译文")
             if truncated and standalone:
-                if batch:
-                    self.admission.record_batch_reply_diagnostics(
-                        batch_reply_diagnostics(messages[-1]["content"], message)
-                    )
                 return batch_reply(messages[-1]["content"], message)
             return message
         finally:
