@@ -85,10 +85,10 @@ def _paragraph_diagnostics(report_path: Path) -> dict:
                 seen.add(identity)
                 last = attempts[-1]
                 result["fallback_paragraphs"] += int(
-                    bool(last.get("fallback_to_translate"))
+                    any(bool(attempt.get("fallback_to_translate")) for attempt in attempts)
                 )
                 errors = [
-                    str(attempt.get("error_message", "")).lower()
+                    str(attempt.get("error_message") or "").lower()
                     for attempt in attempts
                 ]
                 result["quality_rejections"] += int(
