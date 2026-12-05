@@ -15,6 +15,7 @@ from pdf2zh_next.config.model import SettingsModel
 from pdf2zh_next.config.model import TranslationSettings
 from pdf2zh_next.config.translate_engine_model import OpenAISettings
 from pdf2zh_next.high_level import _shared_document_run_context
+from pdf2zh_next.translator.document_dispatch import DocumentDispatch
 from pdf2zh_next.translator.rate_limiter.adaptive import AdaptiveLimiter
 from pdf2zh_next.translator.rate_limiter.qps_rate_limiter import QPSRateLimiter
 from pdf2zh_next.translator.translator_impl.openai import OpenAITranslator
@@ -162,19 +163,6 @@ def test_cold_start_is_limited_by_known_rpm_and_tpm():
     assert rpm.limit == tpm.limit == 4
 
 
-def _control_window(
-    limiter, clock, *, source=100, latency=1.0, last_delay=0, backlog=True
-):
-    limiter.dispatch_state(int(backlog), 0)
-    requests = [limiter.acquire() for _ in range(min(limiter.limit, 16))]
-    clock.now += latency
-    for index, request in enumerate(requests):
-        if index == len(requests) - 1:
-            clock.now += last_delay
-        feedback = limiter.release(request, status=200, defer_success=True)
-        limiter.record_result(feedback, 500, source_tokens=source)
-
-
 def _manual_clock(monkeypatch):
     clock = SimpleNamespace(now=0.0)
     monkeypatch.setattr(
@@ -184,45 +172,62 @@ def _manual_clock(monkeypatch):
     return clock
 
 
-def test_growth_uses_source_throughput_and_stops_after_two_flat_windows(monkeypatch):
-    clock = _manual_clock(monkeypatch)
+def test_aimd_growth_requires_success_count_and_backlog():
     limiter = AdaptiveLimiter()
-    _control_window(limiter, clock, backlog=False)
+    for _ in range(8):
+        limiter.release(limiter.acquire(), status=200)
     assert limiter.limit == 4
-    _control_window(limiter, clock)
-    assert limiter.limit == 5
-    _control_window(limiter, clock, source=80)
-    assert limiter.limit == 5
-    _control_window(limiter, clock, source=80)
-    assert limiter.limit == 4
-    assert limiter.snapshot()["growth_paused"]
-    _control_window(limiter, clock)
-    assert limiter.limit == 4
-    _control_window(limiter, clock, source=110)
-    assert limiter.limit == 5
-    assert not limiter.snapshot()["growth_paused"]
 
-
-def test_recovery_grows_proportionally_and_exits_after_three_healthy_windows(
-    monkeypatch,
-):
-    clock = _manual_clock(monkeypatch)
-    limiter = AdaptiveLimiter()
-    for expected in (5, 6, 8):
-        _control_window(limiter, clock)
+    # A newly busy queue can use the success count already gathered at this limit.
+    limiter.dispatch_state(20, 0)
+    limiter.release(limiter.acquire(), status=200)
+    assert limiter.limit == 6
+    for current, expected in ((6, 9), (9, 14), (14, 21), (21, 32), (32, 32)):
+        for _ in range(current - 1):
+            limiter.release(limiter.acquire(), status=200)
+            assert limiter.limit == current
+        limiter.release(limiter.acquire(), status=200)
         assert limiter.limit == expected
-    limiter.release(
-        limiter.acquire(), status=429, retry_after=2, rate_limit_cause="concurrency"
-    )
-    assert limiter.limit == 5
+
+
+def test_429_uses_capped_exponential_cooldown_and_exact_ceil(monkeypatch):
+    clock = _manual_clock(monkeypatch)
+    limiter = AdaptiveLimiter()
+    limiter.dispatch_state(10, 0)
+    for _ in range(4):
+        limiter.release(limiter.acquire(), status=200)
+    assert limiter.limit == 6
+
+    for expected_limit, wait in ((5, 1), (4, 2), (3, 4), (3, 8), (3, 8)):
+        limiter.release(limiter.acquire(), status=429)
+        assert limiter.limit == expected_limit
+        assert limiter.snapshot()["cooldown_seconds"] == wait
+        clock.now += wait - 0.01
+        assert limiter.try_reserve(1) is None
+        clock.now += 0.01
+
+
+def test_recovered_success_resets_streak_and_counts_toward_growth(monkeypatch):
+    clock = _manual_clock(monkeypatch)
+    limiter = AdaptiveLimiter()
+    limiter.dispatch_state(10, 0)
+    bad, in_flight = limiter.acquire(), limiter.acquire()
+    limiter.release(bad, status=429)
+    limiter.release(in_flight, status=200)
+    assert limiter.limit == 3
+    assert limiter.snapshot()["consecutive_429"] == 1
     assert limiter.try_reserve(1) is None
-    clock.now += 2
-    for expected in (6, 8, 10):
-        _control_window(limiter, clock)
-        assert limiter.limit == expected
-        assert limiter.snapshot()["recovering"] == (expected < 10)
-    _control_window(limiter, clock)
-    assert limiter.limit == 12
+
+    clock.now = 1
+    limiter.release(limiter.acquire(), status=200)
+    assert limiter.snapshot()["consecutive_429"] == 0
+    limiter.release(limiter.acquire(), status=200)
+    assert limiter.limit == 3
+    limiter.release(limiter.acquire(), status=200)
+    assert limiter.limit == 5
+    limiter.release(limiter.acquire(), status=429)
+    assert limiter.limit == 4
+    assert limiter.snapshot()["cooldown_seconds"] == 1
 
 
 def test_legacy_qps_does_not_change_supply_and_same_target_shares_budget(monkeypatch):
@@ -426,62 +431,22 @@ def test_checkpoint_retry_and_usage_or_estimation(monkeypatch, tmp_path):
     assert metrics["fallback_requests"] == 2
 
 
-def test_adaptive_admission_backs_off_when_throughput_and_latency_both_worsen(
-    monkeypatch,
-):
-    clock = _manual_clock(monkeypatch)
-    limiter = AdaptiveLimiter()
-    _control_window(limiter, clock)
-    assert limiter.limit == 5
-
-    _control_window(limiter, clock, last_delay=3)
-    assert limiter.limit == 5
-    assert not limiter.snapshot()["recovering"]
-    _control_window(limiter, clock, latency=2)
-    assert limiter.limit == 5
-    _control_window(limiter, clock, latency=2)
-    assert limiter.limit == 3
-    assert limiter.snapshot()["recovering"]
-
-
-@pytest.mark.parametrize(
-    ("error", "headers", "cause", "limit"),
-    [
-        (
-            {"code": "rate_limit_exceeded", "message": "Requests per minute"},
-            {},
-            "rpm",
-            4,
-        ),
-        ({}, {"x-ratelimit-remaining-tokens": "0"}, "tpm", 4),
-        ({"code": "concurrency_limit_exceeded"}, {}, "concurrency", 2),
-        ({"message": "Server overloaded"}, {}, "server", 4),
-        ({"message": "Try later"}, {}, "unknown", 2),
-    ],
-)
-def test_transport_classifies_rate_limits_and_obeys_retry_after(
-    monkeypatch, error, headers, cause, limit
-):
+def test_retry_after_can_exceed_the_default_eight_second_cap(monkeypatch):
     clock = _manual_clock(monkeypatch)
     gate = AdaptiveLimiter()
 
     def send(_client, request, **_kwargs):
-        return httpx.Response(
-            429,
-            request=request,
-            headers={**headers, "Retry-After": "3"},
-            json={"error": error},
-        )
+        return httpx.Response(429, request=request, headers={"Retry-After": "12"})
 
     monkeypatch.setattr(httpx.Client, "send", send)
     with TranslationHTTPClient(gate) as client:
         assert client.get("https://test.invalid").status_code == 429
-    assert gate.snapshot()["rate_limit_causes"] == {cause: 1}
-    assert gate.limit == limit
-    clock.now = 2.99
+    assert gate.limit == 3
+    assert gate.snapshot()["cooldown_seconds"] == 12
+    clock.now = 11.99
     assert gate.try_reserve(1) is None
-    clock.now = 3
-    assert all(gate.try_reserve(1) is not None for _ in range(limit))
+    clock.now = 12
+    assert all(gate.try_reserve(1) is not None for _ in range(3))
 
 
 def test_explicit_quota_reset_can_extend_retry_after(monkeypatch):
@@ -491,7 +456,6 @@ def test_explicit_quota_reset_can_extend_retry_after(monkeypatch):
         gate.acquire(),
         status=429,
         retry_after=1,
-        rate_limit_cause="tpm",
         quota_headers={
             "x-ratelimit-limit-tokens": "100",
             "x-ratelimit-remaining-tokens": "0",
@@ -502,47 +466,99 @@ def test_explicit_quota_reset_can_extend_retry_after(monkeypatch):
     assert gate.try_reserve(1) is None
     clock.now = 5
     assert gate.try_reserve(1) is not None
-    assert gate.limit == 4
-    assert not gate.snapshot()["recovering"]
+    assert gate.limit == 3
     assert gate.try_reserve(99) is not None
     assert gate.try_reserve(1) is None
     with pytest.raises(ValueError, match="服务商配额"):
         gate.try_reserve(101)
 
 
-def test_repeated_server_errors_back_off_without_long_term_pacing(monkeypatch):
-    clock = _manual_clock(monkeypatch)
-    gate = AdaptiveLimiter()
-    for _ in range(2):
-        gate.release(gate.acquire(), status=503)
-        assert gate.limit == 4
-    gate.release(gate.acquire(), status=503, retry_after=2)
-    assert gate.limit == 2
-    assert gate.try_reserve(1) is None
-    clock.now = 2
-    assert all(gate.try_reserve(1) is not None for _ in range(2))
+@pytest.mark.parametrize("error_kind", ["server", "timeout"])
+def test_transient_error_only_retries_its_request_three_times(monkeypatch, error_kind):
+    translator = _make_translator(adaptive=True)
+    calls = []
+    delays = []
+
+    def send(_client, request, **_kwargs):
+        calls.append(request)
+        if error_kind == "timeout":
+            raise httpx.ReadTimeout("test timeout", request=request)
+        return httpx.Response(503, request=request, json={"error": {"message": "busy"}})
+
+    monkeypatch.setattr(httpx.Client, "send", send)
+    monkeypatch.setattr(translator.admission, "wait_for_retry", delays.append)
+    with translator.client, pytest.raises(openai.APIError):
+        translator.translate("transient-error-test", ignore_cache=True)
+    assert len(calls) == 3
+    assert delays == [1, 2]
+    stats = translator.admission.snapshot()
+    assert stats["limit"] == 4
+    assert stats["retries"] == 2
+    assert stats["cooldown_seconds"] == 0
 
 
-def test_transient_errors_are_retried(monkeypatch):
-    translator = _make_translator()
-    monkeypatch.setattr(
-        "pdf2zh_next.translator.translator_impl.openai.random.uniform",
-        lambda *_args: 0.0,
-    )
-    calls = 0
+def test_local_retry_does_not_hold_the_http_slot_or_stop_dispatch(monkeypatch):
+    translator = _make_translator(adaptive=True)
+    gate = translator.admission
+    retry_waiting, release = Event(), Event()
+    seen = set()
 
-    def create(**_kwargs):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            raise openai.APITimeoutError(
-                request=httpx.Request("POST", "https://test.invalid")
+    def pause(delay):
+        assert delay == 1
+        retry_waiting.set()
+        assert release.wait(3)
+
+    def send(_client, request, **_kwargs):
+        body = request.content
+        if b"will-retry" in body and b"will-retry" not in seen:
+            seen.add(b"will-retry")
+            return httpx.Response(
+                503, request=request, json={"error": {"message": "busy"}}
             )
-        return _completion()
+        return httpx.Response(
+            200, request=request, json={"choices": [{"message": {"content": "译文"}}]}
+        )
 
-    monkeypatch.setattr(translator.client.chat.completions, "create", create)
-    assert translator.translate("hello", ignore_cache=True) == "译文"
-    assert calls == 2
+    monkeypatch.setattr(httpx.Client, "send", send)
+    monkeypatch.setattr(gate, "wait_for_retry", pause)
+    dispatcher = DocumentDispatch(ThreadPoolExecutor(4), gate)
+    try:
+        with translator.client:
+            failed = dispatcher.submit(
+                0, lambda: translator.translate("will-retry", ignore_cache=True)
+            )
+            assert retry_waiting.wait(3)
+            assert gate.snapshot()["in_flight"] == 0
+            healthy = dispatcher.submit(
+                1, lambda: translator.translate("other-work", ignore_cache=True)
+            )
+            assert healthy.result(timeout=3) == "译文"
+            assert not failed.done()
+            release.set()
+            assert failed.result(timeout=3) == "译文"
+        assert gate.snapshot()["attempts"] == 3
+    finally:
+        release.set()
+        dispatcher.shutdown()
+
+
+def test_large_retry_does_not_block_smaller_requests_under_tpm():
+    gate = AdaptiveLimiter(tokens_per_minute=100)
+    gate.release(gate.acquire(80), status=200, reserved_tokens=80)
+    with ThreadPoolExecutor(1) as pool:
+        blocked = pool.submit(gate.acquire, 40)
+        try:
+            deadline = time.monotonic() + 2
+            while gate.snapshot()["http_waiting"] == 0:
+                assert time.monotonic() < deadline
+                time.sleep(0.005)
+            permitted = gate.try_reserve(20)
+            assert permitted is not None
+            gate.discard_reservation(permitted)
+        finally:
+            gate.stop("cancelled")
+        with pytest.raises(RuntimeError, match="cancelled"):
+            blocked.result(timeout=2)
 
 
 def test_identical_inflight_texts_share_one_request(monkeypatch):

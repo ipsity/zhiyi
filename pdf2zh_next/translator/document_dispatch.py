@@ -80,6 +80,7 @@ class DocumentDispatch:
                     queue.popleft()
                     self._fallback_streak = self._fallback_streak + 1 if lane else 0
                     self._running += 1
+                    self._admission.dispatch_state(waiting - 1, self._running)
                     self._admission.record_dispatch(time.monotonic() - queued_at)
                     self.executor.submit(self._run, invoke, future, reservation)
                     break

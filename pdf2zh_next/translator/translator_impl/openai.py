@@ -1,7 +1,5 @@
 import json
 import logging
-import random
-import re
 import time
 from contextvars import ContextVar
 from email.utils import parsedate_to_datetime
@@ -27,18 +25,17 @@ from pdf2zh_next.translator.rate_limiter.adaptive import AdaptiveLimiter
 
 logger = logging.getLogger(__name__)
 
-_MAX_ATTEMPTS = 8
+_MAX_ATTEMPTS = 3
 _network_seconds = ContextVar("translation_network_seconds", default=0.0)
 _batch_input_tokens = ContextVar("translation_batch_input_tokens", default=None)
 _quota_tokens = ContextVar("translation_quota_tokens", default=1)
-_retry_deadline = ContextVar("translation_retry_deadline", default=None)
+_request_attempts = ContextVar("translation_request_attempts", default=None)
 _batch_truncated = ContextVar("translation_batch_truncated", default=False)
 # False selects transport-level feedback; a desktop call supplies its usable
 # item count once the batch response has been decoded.
 _delivery = ContextVar("translation_delivery", default=False)
 _token_feedback = ContextVar("translation_token_feedback", default=(0, False))
-_RETRY_BUDGET_SECONDS = 240.0
-_RETRYABLE_STATUS_CODES = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
+_RETRYABLE_STATUS_CODES = frozenset({408, 409, 425, 429})
 
 
 class TranslationHTTPClient(httpx.Client):
@@ -54,9 +51,7 @@ class TranslationHTTPClient(httpx.Client):
 
     def send(self, request: httpx.Request, **kwargs) -> httpx.Response:
         reserved = _quota_tokens.get()
-        admission = self.admission.acquire(
-            reserved, retry_deadline=_retry_deadline.get()
-        )
+        admission = self.admission.acquire(reserved)
         response = None
         try:
             if (tokens := _batch_input_tokens.get()) is not None:
@@ -71,12 +66,9 @@ class TranslationHTTPClient(httpx.Client):
             sample = self.admission.release(
                 admission,
                 status=status,
-                retry_after=_retry_after(response.headers)
-                if status in _RETRYABLE_STATUS_CODES
-                else None,
-                defer_success=deferred,
+                retry_after=_retry_after(response.headers) if status == 429 else None,
+                track_result=deferred,
                 quota_headers=response.headers if response is not None else None,
-                rate_limit_cause=_rate_limit_cause(response) if status == 429 else None,
                 reserved_tokens=reserved,
             )
             if deferred:
@@ -102,9 +94,8 @@ def _is_retryable(error: Exception) -> bool:
         ),
     ):
         return True
-    return (
-        isinstance(error, openai.APIStatusError)
-        and error.status_code in _RETRYABLE_STATUS_CODES
+    return isinstance(error, openai.APIStatusError) and (
+        error.status_code in _RETRYABLE_STATUS_CODES or 500 <= error.status_code < 600
     )
 
 
@@ -122,37 +113,6 @@ def _terminal_response(response: httpx.Response) -> str | None:
         except (AttributeError, ValueError):
             pass
     return messages.get(response.status_code)
-
-
-def _rate_limit_cause(response: httpx.Response) -> str:
-    try:
-        body = response.json()
-        error = body.get("error", body) if isinstance(body, dict) else {}
-    except ValueError:
-        error = {}
-    if isinstance(error, dict):
-        code = " ".join(str(error.get(key, "")) for key in ("code", "type", "param"))
-        detail = re.sub(
-            r"[^a-z0-9]+", " ", f"{code} {error.get('message', '')}".lower()
-        )
-        if re.search(r"\b(concurren\w*|simultaneous)\b", detail):
-            return "concurrency"
-        if re.search(r"\b(tpm|tokens? per minute|token rate limit)\b", detail):
-            return "tpm"
-        if re.search(r"\b(rpm|requests? per minute|request rate limit)\b", detail):
-            return "rpm"
-        if re.search(r"\b(overload\w*|server busy|service unavailable)\b", detail):
-            return "server"
-        if error.get("type") in ("requests", "tokens"):
-            return "rpm" if error["type"] == "requests" else "tpm"
-    if any(
-        response.headers.get(f"x-ratelimit-remaining-{name}", "").strip() == "0"
-        for name in ("tokens", "project-tokens")
-    ):
-        return "tpm"
-    if response.headers.get("x-ratelimit-remaining-requests", "").strip() == "0":
-        return "rpm"
-    return "unknown"
 
 
 def _completion_tokens(usage, text: str) -> tuple[int, bool]:
@@ -194,15 +154,6 @@ def _retry_after(headers: httpx.Headers) -> float | None:
             return max(0.0, parsedate_to_datetime(raw).timestamp() - time.time())
         except (ValueError, TypeError, OverflowError, OSError):
             return None
-
-
-def _retry_delay(error: Exception, attempt: int) -> float:
-    headers = getattr(getattr(error, "response", None), "headers", None)
-    delay = _retry_after(headers) if headers is not None else None
-    if delay is not None:
-        return delay
-    ceiling = min(0.5 * (2 ** (attempt - 1)), 8.0)
-    return random.uniform(0.0, ceiling)  # noqa: S311 - retry jitter only
 
 
 def rejected_option(error: openai.BadRequestError, option: str) -> bool:
@@ -408,6 +359,9 @@ class OpenAITranslator(BaseTranslator):
                     if output_tokens and output_option
                     else {}
                 )
+                attempt = _request_attempts.get()
+                if attempt is not None:
+                    _request_attempts.set(attempt + 1)
                 try:
                     response = self.client.chat.completions.create(
                         model=self.model,
@@ -433,6 +387,8 @@ class OpenAITranslator(BaseTranslator):
                         }
                         self.enable_json_mode = False
                     else:
+                        raise
+                    if attempt is not None and attempt + 1 >= _MAX_ATTEMPTS:
                         raise
             self._record_usage(response)
             choice = response.choices[0]
@@ -472,54 +428,30 @@ class OpenAITranslator(BaseTranslator):
             if delivery_token is not None:
                 _delivery.reset(delivery_token)
 
-    def _call_with_retry(
-        self,
-        call,
-        *,
-        attempts: int = _MAX_ATTEMPTS,
-        network_budget: float = _RETRY_BUDGET_SECONDS,
-    ):
+    def _call_with_retry(self, call):
         _network_seconds.set(0.0)
-        deadline_token = _retry_deadline.set(None)
+        attempt_token = _request_attempts.set(0)
         try:
-            for attempt in range(1, attempts + 1):
+            for attempt in range(1, _MAX_ATTEMPTS + 1):
                 self.admission.raise_if_stopped()
                 try:
                     return call()
                 except Exception as error:
                     self.admission.raise_if_stopped()
-                    remaining = network_budget - _network_seconds.get()
-                    deadline = _retry_deadline.get()
-                    wall_clock = perf_counter()
-                    if deadline is not None:
-                        remaining = min(remaining, deadline - wall_clock)
-                    if (
-                        attempt >= attempts
-                        or not _is_retryable(error)
-                        or remaining <= 0
-                    ):
+                    if max(
+                        attempt, _request_attempts.get()
+                    ) >= _MAX_ATTEMPTS or not _is_retryable(error):
                         raise
-                    delay = _retry_delay(error, attempt)
-                    if delay >= remaining:
-                        raise
-                    if deadline is None:
-                        _retry_deadline.set(wall_clock + remaining)
                     self.admission.count_retry()
-                    if isinstance(error, openai.RateLimitError) or (
-                        isinstance(error, openai.APIStatusError)
-                        and error.status_code in (408, 500, 502, 503, 504)
-                        and _retry_after(error.response.headers) is not None
-                    ):
+                    if isinstance(error, openai.RateLimitError):
+                        # The transport recorded the shared cooldown before releasing its slot.
                         continue
-                    logger.warning(
-                        "Translation attempt %d/%d: %s",
-                        attempt,
-                        attempts,
-                        type(error).__name__,
-                    )
+                    headers = getattr(getattr(error, "response", None), "headers", None)
+                    retry_after = _retry_after(headers) if headers is not None else None
+                    delay = max(2 ** (attempt - 1), retry_after or 0)
                     self.admission.wait_for_retry(delay)
         finally:
-            _retry_deadline.reset(deadline_token)
+            _request_attempts.reset(attempt_token)
 
     def do_translate(self, text, rate_limit_params: dict = None) -> str:
         options = self.options.copy()
@@ -575,9 +507,7 @@ class OpenAITranslator(BaseTranslator):
                 return self._translate_batch(
                     text, options, budgets, rate_limit_params["paragraph_token_count"]
                 )
-            # Retry a quick transient failure once. If a whole batch has already
-            # taken a long time, let BabelDOC retry its individual paragraphs.
-            return self._call_with_retry(send, attempts=2, network_budget=20)
+            return self._call_with_retry(send)
         self.admission.count_fallback()
         started = perf_counter()
         try:
@@ -590,7 +520,7 @@ class OpenAITranslator(BaseTranslator):
                     return self._translate_single(text, send)
                 finally:
                     _delivery.reset(delivery)
-            return self._call_with_retry(send, attempts=3)
+            return self._call_with_retry(send)
         finally:
             self.admission.record_fallback_time(perf_counter() - started)
 
@@ -618,8 +548,6 @@ class OpenAITranslator(BaseTranslator):
                         output_tokens=quota,
                         batch_tokens=round(planned_input * weight / total),
                     ),
-                    attempts=2,
-                    network_budget=20,
                 )
             except openai.APITimeoutError:
                 response = "[]"
@@ -717,9 +645,8 @@ class OpenAITranslator(BaseTranslator):
         budget = self.model_budget
         framing, delimiter, _ = prompt.partition(SINGLE_INPUT)
         if not delimiter:
-            return self._call_with_retry(send, attempts=3)
+            return self._call_with_retry(send)
         prefix_size = len(framing + delimiter)
-        started = perf_counter()
 
         def translate_part(part, split_on_truncation):
             source = part[prefix_size:]
@@ -729,13 +656,8 @@ class OpenAITranslator(BaseTranslator):
             cap = self._single_output_cap(part)
             if cap < 1:
                 raise ValueError("单段翻译超出模型上下文预算")
-            remaining = _RETRY_BUDGET_SECONDS - (perf_counter() - started)
-            if remaining <= 0:
-                raise TimeoutError("长段落已用完翻译时间预算")
             try:
-                translation = self._call_with_retry(
-                    lambda: send(part, cap), attempts=3, network_budget=remaining
-                )
+                translation = self._call_with_retry(lambda: send(part, cap))
             except TruncatedTranslationError:
                 smaller = split_single_prompt(
                     part, budget, max_input=estimate_tokens(source) // 2

@@ -7,7 +7,6 @@ import pytest
 from pdf2zh_next.translator.document_checkpoint import DocumentCheckpoint
 from pdf2zh_next.translator.document_checkpoint import batch_reply
 from pdf2zh_next.translator.rate_limiter.adaptive import AdaptiveLimiter
-from pdf2zh_next.translator.translator_impl.openai import _network_seconds
 from test_translation_concurrency import _make_translator
 
 
@@ -147,11 +146,12 @@ def test_failed_batch_is_replayed_as_fallback_after_restart(tmp_path, monkeypatc
         )
     )
     monkeypatch.setattr(tr.client.chat.completions, "create", fail)
+    monkeypatch.setattr(tr.admission, "wait_for_retry", Mock())
     for _ in range(2):
         reply = tr.llm_translate(batch(3), True, {"request_json_mode": True})
         assert [x["output"] for x in json.loads(reply)] == [None] * 3
         tr.checkpoint = DocumentCheckpoint(db)
-    assert fail.call_count == 2
+    assert fail.call_count == 3
     tr.client.close()
 
 
@@ -162,32 +162,6 @@ def test_isolated_timeouts_do_not_reduce_initial_concurrency():
         gate.release(x, status=None if wave % 5 == 0 else 200)
         gate.release(y, status=200)
         assert gate.limit == 4
-
-
-def test_queue_delay_does_not_spend_retry_budget(monkeypatch):
-    tr = _make_translator()
-    times = iter([0, 1100, 1110, 1120])
-    # The admission wait consumes 1100 wall-clock seconds. Only the transport
-    # attempt contributes to the retry decision.
-    from pdf2zh_next.translator.translator_impl import openai as impl
-
-    clock = Mock(monotonic=lambda: next(times))
-    monkeypatch.setattr(impl, "time", clock)
-    waited = Mock()
-    monkeypatch.setattr(tr.admission, "wait_for_retry", waited)
-
-    def fail_then_succeed():
-        if not waited.called:
-            clock.monotonic()
-            clock.monotonic()
-            _network_seconds.set(10)
-            raise openai.APITimeoutError(
-                request=httpx.Request("POST", "https://test.invalid")
-            )
-        return "ok"
-
-    assert tr._call_with_retry(fail_then_succeed) == "ok"
-    tr.client.close()
 
 
 def test_repair_reuses_the_successful_sibling(tmp_path):
