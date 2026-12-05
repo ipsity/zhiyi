@@ -180,118 +180,100 @@ class TranslationService:
                 stage = Path(folder)
                 settings.translation.output = folder
                 settings._paragraph_report = stage / "translate_tracking.json"
-                partial = None
-                for attempt in range(2):
-                    finish = None
-                    latest = {}
-                    settings._paragraph_report.unlink(missing_ok=True)
-                    try:
-                        async with aclosing(
-                            do_translate_async_stream(settings, pdf_file)
-                        ) as stream:
-                            async for event in stream:
-                                kind = event["type"]
-                                if kind == "request_activity":
-                                    latest = {
-                                        key: value
-                                        for key, value in event.items()
-                                        if key != "type"
-                                    }
-                                if kind == "finish":
-                                    finish = event
-                                    break
-                                if kind == "error":
-                                    run_metrics.append(latest)
-                                    if partial:
-                                        break
-                                    event["stats"] = await self._record_metrics(
-                                        output_directory,
-                                        pdf_file,
-                                        started,
-                                        None,
-                                        None,
-                                        run_metrics,
-                                        status="error",
-                                    )
-                                yield {**event, "source_file": str(pdf_file)}
-                                if kind == "error":
-                                    return
-                    except asyncio.CancelledError:
-                        await self._record_metrics(
-                            output_directory,
-                            pdf_file,
-                            started,
-                            None,
-                            None,
-                            [*run_metrics, latest],
-                            status="cancelled",
-                        )
-                        raise
-                    if finish is None and partial:
-                        partial["stats"] = await self._record_metrics(
-                            output_directory,
-                            pdf_file,
-                            started,
-                            partial["total"],
-                            partial["pending"],
-                            run_metrics,
-                            status="partial",
-                        )
-                        yield partial
-                        break
-                    if finish is None or not settings._paragraph_report.is_file():
-                        raise RuntimeError(f"{pdf_file.name} 缺少段落核对结果。")
-                    total, pending = await asyncio.to_thread(
-                        checkpoint.reconcile, settings._paragraph_report
-                    )
-                    run_metrics.append(
-                        {
-                            **finish.get("request_metrics", {}),
-                            "pending_paragraphs": len(pending),
-                        }
-                    )
-                    result = finish["translate_result"]
-                    paths = [Path(result.dual_pdf_path), Path(result.mono_pdf_path)]
-                    if any(
-                        p.parent.resolve() != stage.resolve() or not p.is_file()
-                        for p in paths
-                    ):
-                        raise RuntimeError(f"{pdf_file.name} 的 PDF 尚未全部写出。")
-                    outputs = []
-                    for path in paths:
-                        name = path.stem + ".待补译.pdf" if pending else path.name
-                        outputs.append(path.replace(output_directory / name))
-                    result.dual_pdf_path, result.mono_pdf_path = outputs
-                    for alias, original, published in zip(
-                        ("no_watermark_dual_pdf_path", "no_watermark_mono_pdf_path"),
-                        paths,
-                        outputs,
-                        strict=True,
-                    ):
-                        if getattr(result, alias, None) == original:
-                            setattr(result, alias, published)
-                    outcome = {
-                        **finish,
-                        "type": "partial" if pending else "finish",
-                        "total": total,
-                        "pending": len(pending),
-                        "source_file": str(pdf_file),
-                    }
-                    if pending and attempt == 0:
-                        partial = outcome
-                        yield {**outcome, "type": "repair"}
-                        continue
-                    outcome["stats"] = await self._record_metrics(
+                finish = None
+                latest = {}
+                try:
+                    async with aclosing(
+                        do_translate_async_stream(settings, pdf_file)
+                    ) as stream:
+                        async for event in stream:
+                            kind = event["type"]
+                            if kind == "request_activity":
+                                latest = {
+                                    key: value
+                                    for key, value in event.items()
+                                    if key != "type"
+                                }
+                            if kind == "finish":
+                                finish = event
+                                break
+                            if kind == "error":
+                                event["stats"] = await self._record_metrics(
+                                    output_directory,
+                                    pdf_file,
+                                    started,
+                                    None,
+                                    None,
+                                    [latest],
+                                    status="error",
+                                )
+                            yield {**event, "source_file": str(pdf_file)}
+                            if kind == "error":
+                                return
+                except asyncio.CancelledError:
+                    await self._record_metrics(
                         output_directory,
                         pdf_file,
                         started,
-                        total,
-                        len(pending),
-                        run_metrics,
-                        status=outcome["type"],
+                        None,
+                        None,
+                        [latest],
+                        status="cancelled",
                     )
-                    yield outcome
-                    break
+                    raise
+                if finish is None or not settings._paragraph_report.is_file():
+                    raise RuntimeError(f"{pdf_file.name} 缺少段落核对结果。")
+                total, pending = await asyncio.to_thread(
+                    checkpoint.reconcile,
+                    settings._paragraph_report,
+                    invalidate_replies=False,
+                )
+                run_metrics.append(
+                    {
+                        **finish.get("request_metrics", {}),
+                        "pending_paragraphs": len(pending),
+                    }
+                )
+                result = finish["translate_result"]
+                paths = [Path(result.dual_pdf_path), Path(result.mono_pdf_path)]
+                if any(
+                    p.parent.resolve() != stage.resolve() or not p.is_file()
+                    for p in paths
+                ):
+                    raise RuntimeError(f"{pdf_file.name} 的 PDF 尚未全部写出。")
+                outputs = [
+                    path.replace(
+                        output_directory
+                        / (path.stem + ".待补译.pdf" if pending else path.name)
+                    )
+                    for path in paths
+                ]
+                result.dual_pdf_path, result.mono_pdf_path = outputs
+                for alias, original, published in zip(
+                    ("no_watermark_dual_pdf_path", "no_watermark_mono_pdf_path"),
+                    paths,
+                    outputs,
+                    strict=True,
+                ):
+                    if getattr(result, alias, None) == original:
+                        setattr(result, alias, published)
+                outcome = {
+                    **finish,
+                    "type": "partial" if pending else "finish",
+                    "total": total,
+                    "pending": len(pending),
+                    "source_file": str(pdf_file),
+                }
+                outcome["stats"] = await self._record_metrics(
+                    output_directory,
+                    pdf_file,
+                    started,
+                    total,
+                    len(pending),
+                    run_metrics,
+                    status=outcome["type"],
+                )
+                yield outcome
 
     async def _record_metrics(
         self, output, source, started, total, pending, passes, *, status

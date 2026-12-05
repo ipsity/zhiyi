@@ -379,17 +379,11 @@ class MainWindow(QMainWindow):
         if kind == "file_start":
             self._active_file = path
             self._paragraph_progress = ""
-            self._repairing = False
             self.translate_page.set_progress_indeterminate(False)
             self.translate_page.set_status(
                 f"{self._completed_files + 1} / {count}" if count > 1 else ""
             )
             self.translate_page.update_file_state(path, "running", 0)
-            return
-        if kind == "repair":
-            self._repairing = True
-            self._paragraph_progress = f"已译 {event['total'] - event['pending']}/{event['total']} · 待补译 {event['pending']}"
-            self.translate_page.set_status(self._paragraph_progress)
             return
         if kind == "request_activity":
             if self._paragraph_progress:
@@ -424,11 +418,9 @@ class MainWindow(QMainWindow):
             self._active_file = None
             return
         if "overall_progress" in event:
-            if event.get("stage") == "Translate Paragraphs" and not self._repairing:
+            if event.get("stage") == "Translate Paragraphs":
                 self._paragraph_progress = f"已处理段落 {event['stage_current']}/{event['stage_total']}"
                 self.translate_page.set_status(self._paragraph_progress)
-            if self._repairing:
-                return
             percent = max(0, min(99, int(event["overall_progress"])))
             self.translate_page.update_file_state(path, "running", percent)
             overall = (self._completed_files * 100 + percent) / count

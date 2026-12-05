@@ -10,13 +10,10 @@ from unittest.mock import Mock
 import httpx
 import openai
 import pytest
-from babeldoc.rust_run_context import PriorityServiceDispatcher
 from openai import OpenAI
 from pdf2zh_next.config.model import SettingsModel
 from pdf2zh_next.config.model import TranslationSettings
 from pdf2zh_next.config.translate_engine_model import OpenAISettings
-from pdf2zh_next.high_level import _shared_document_run_context
-from pdf2zh_next.translator.document_dispatch import DocumentDispatch
 from pdf2zh_next.translator.rate_limiter.adaptive import AdaptiveLimiter
 from pdf2zh_next.translator.rate_limiter.qps_rate_limiter import QPSRateLimiter
 from pdf2zh_next.translator.translator_impl.openai import OpenAITranslator
@@ -200,11 +197,11 @@ def test_startup_saturates_four_slots_without_a_probe(monkeypatch):
 
 def test_cold_start_is_limited_by_known_rpm_and_tpm():
     rpm = AdaptiveLimiter(requests_per_minute=3)
-    assert all(rpm.try_reserve(1) is not None for _ in range(3))
-    assert rpm.try_reserve(1) is None
+    assert all(rpm.try_start(1)[0] is not None for _ in range(3))
+    assert rpm.try_start(1)[0] is None
     tpm = AdaptiveLimiter(tokens_per_minute=200)
-    assert all(tpm.try_reserve(100) is not None for _ in range(2))
-    assert tpm.try_reserve(1) is None
+    assert all(tpm.try_start(100)[0] is not None for _ in range(2))
+    assert tpm.try_start(1)[0] is None
     assert rpm.limit == tpm.limit == 4
 
 
@@ -248,7 +245,7 @@ def test_429_uses_capped_exponential_cooldown_and_exact_ceil(monkeypatch):
         assert limiter.limit == expected_limit
         assert limiter.snapshot()["cooldown_seconds"] == wait
         clock.now += wait - 0.01
-        assert limiter.try_reserve(1) is None
+        assert limiter.try_start(1)[0] is None
         clock.now += 0.01
 
 
@@ -261,7 +258,7 @@ def test_recovered_success_resets_streak_and_counts_toward_growth(monkeypatch):
     limiter.release(in_flight, status=200)
     assert limiter.limit == 3
     assert limiter.snapshot()["consecutive_429"] == 1
-    assert limiter.try_reserve(1) is None
+    assert limiter.try_start(1)[0] is None
 
     clock.now = 1
     limiter.release(limiter.acquire(), status=200)
@@ -306,59 +303,6 @@ def test_legacy_qps_does_not_change_supply_and_same_target_shares_budget(monkeyp
             == 32
         )
         check.assert_called_once()
-
-
-def test_native_dispatchers_share_one_executor(monkeypatch):
-    gate = AdaptiveLimiter(8, fixed=True)
-    config = SimpleNamespace(translator=SimpleNamespace(admission=gate))
-    a, b = (PriorityServiceDispatcher(None, gate.maximum) for _ in range(2))
-    unused = b.pool
-    context = SimpleNamespace(dispatcher_a=a, dispatcher_b=b)
-    active = Event()
-    release = Event()
-    counts = {"a": 0, "b": 0}
-    lock = Lock()
-    finished = []
-
-    def send(_client, request, **_kwargs):
-        with lock:
-            counts[request.url.path.lstrip("/")] += 1
-            if sum(counts.values()) == 8:
-                active.set()
-        assert release.wait(5)
-        return httpx.Response(200, request=request)
-
-    monkeypatch.setattr(
-        "pdf2zh_next.high_level._babeldoc_run_context", lambda _: context
-    )
-    monkeypatch.setattr(httpx.Client, "send", send)
-    try:
-        assert _shared_document_run_context(config) is context
-        assert a.pool.dispatch is b.pool.dispatch
-        with pytest.raises(RuntimeError, match="shutdown"):
-            unused.submit(lambda: None)
-        with TranslationHTTPClient(gate) as client:
-            a.service = b.service = client
-            for i in range(16):
-                pool, name = (a, "a") if i % 2 else (b, "b")
-                pool.submit(
-                    "get", (f"https://test.invalid/{name}",), None, finished.append
-                )
-            try:
-                assert active.wait(5)
-                assert counts["a"] > 0 and counts["b"] > 0
-                assert sum(counts.values()) == 8
-            finally:
-                release.set()
-            b.close()
-            assert len(finished) == 16
-            assert all(f.result().status_code == 200 for f in finished)
-        assert gate.snapshot()["peak_in_flight"] == 8
-        assert gate.snapshot()["peak_workers_running"] <= 8
-    finally:
-        release.set()
-        b.close()
-        a.close()
 
 
 def test_adaptive_retry_pauses_other_senders_and_recovers(monkeypatch):
@@ -473,7 +417,6 @@ def test_checkpoint_retry_and_usage_or_estimation(monkeypatch, tmp_path):
     assert metrics["retries"] == metrics["http_5xx"] == 1
     assert metrics["completion_tokens"] == 19
     assert metrics["estimated_completion_tokens"] == 2
-    assert metrics["fallback_requests"] == 2
 
 
 def test_retry_after_can_exceed_the_default_eight_second_cap(monkeypatch):
@@ -489,9 +432,9 @@ def test_retry_after_can_exceed_the_default_eight_second_cap(monkeypatch):
     assert gate.limit == 3
     assert gate.snapshot()["cooldown_seconds"] == 12
     clock.now = 11.99
-    assert gate.try_reserve(1) is None
+    assert gate.try_start(1)[0] is None
     clock.now = 12
-    assert all(gate.try_reserve(1) is not None for _ in range(3))
+    assert all(gate.try_start(1)[0] is not None for _ in range(3))
 
 
 def test_explicit_quota_reset_can_extend_retry_after(monkeypatch):
@@ -508,14 +451,14 @@ def test_explicit_quota_reset_can_extend_retry_after(monkeypatch):
         },
     )
     clock.now = 4.99
-    assert gate.try_reserve(1) is None
+    assert gate.try_start(1)[0] is None
     clock.now = 5
-    assert gate.try_reserve(1) is not None
+    assert gate.try_start(1)[0] is not None
     assert gate.limit == 3
-    assert gate.try_reserve(99) is not None
-    assert gate.try_reserve(1) is None
+    assert gate.try_start(99)[0] is not None
+    assert gate.try_start(1)[0] is None
     with pytest.raises(ValueError, match="服务商配额"):
-        gate.try_reserve(101)
+        gate.try_start(101)
 
 
 @pytest.mark.parametrize("error_kind", ["server", "timeout"])
@@ -566,25 +509,18 @@ def test_local_retry_does_not_hold_the_http_slot_or_stop_dispatch(monkeypatch):
 
     monkeypatch.setattr(httpx.Client, "send", send)
     monkeypatch.setattr(gate, "wait_for_retry", pause)
-    dispatcher = DocumentDispatch(ThreadPoolExecutor(4), gate)
-    try:
-        with translator.client:
-            failed = dispatcher.submit(
-                0, lambda: translator.translate("will-retry", ignore_cache=True)
-            )
+    with translator.client, ThreadPoolExecutor(2) as executor:
+        try:
+            failed = executor.submit(translator.translate, "will-retry", True)
             assert retry_waiting.wait(3)
             assert gate.snapshot()["in_flight"] == 0
-            healthy = dispatcher.submit(
-                1, lambda: translator.translate("other-work", ignore_cache=True)
-            )
+            healthy = executor.submit(translator.translate, "other-work", True)
             assert healthy.result(timeout=3) == "译文"
             assert not failed.done()
+        finally:
             release.set()
-            assert failed.result(timeout=3) == "译文"
-        assert gate.snapshot()["attempts"] == 3
-    finally:
-        release.set()
-        dispatcher.shutdown()
+        assert failed.result(timeout=3) == "译文"
+    assert gate.snapshot()["attempts"] == 3
 
 
 def test_large_retry_does_not_block_smaller_requests_under_tpm():
@@ -597,9 +533,9 @@ def test_large_retry_does_not_block_smaller_requests_under_tpm():
             while gate.snapshot()["http_waiting"] == 0:
                 assert time.monotonic() < deadline
                 time.sleep(0.005)
-            permitted = gate.try_reserve(20)
-            assert permitted is not None
-            gate.discard_reservation(permitted)
+            permitted, delay = gate.try_start(20)
+            assert permitted is not None and delay == 0
+            gate.release(permitted, status=200, reserved_tokens=20)
         finally:
             gate.stop("cancelled")
         with pytest.raises(RuntimeError, match="cancelled"):

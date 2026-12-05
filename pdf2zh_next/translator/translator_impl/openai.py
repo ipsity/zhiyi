@@ -4,7 +4,6 @@ import time
 from contextvars import ContextVar
 from email.utils import parsedate_to_datetime
 from math import isfinite
-from time import perf_counter
 
 import httpx
 import openai
@@ -15,7 +14,6 @@ from pdf2zh_next.translator.base_translator import BaseTranslator
 from pdf2zh_next.translator.document_checkpoint import DocumentCheckpoint
 from pdf2zh_next.translator.document_checkpoint import batch_reply
 from pdf2zh_next.translator.model_budget import SINGLE_INPUT
-from pdf2zh_next.translator.model_budget import BatchSizing
 from pdf2zh_next.translator.model_budget import ModelBudget
 from pdf2zh_next.translator.model_budget import estimate_tokens
 from pdf2zh_next.translator.model_budget import optional_limit
@@ -26,11 +24,10 @@ from pdf2zh_next.translator.rate_limiter.adaptive import AdaptiveLimiter
 logger = logging.getLogger(__name__)
 
 _MAX_ATTEMPTS = 3
-_network_seconds = ContextVar("translation_network_seconds", default=0.0)
 _batch_input_tokens = ContextVar("translation_batch_input_tokens", default=None)
 _quota_tokens = ContextVar("translation_quota_tokens", default=1)
+_scheduled_request = ContextVar("scheduled_translation_request", default=False)
 _request_attempts = ContextVar("translation_request_attempts", default=None)
-_batch_truncated = ContextVar("translation_batch_truncated", default=False)
 # False selects transport-level success counting for non-translation calls.
 # Translation calls report success after decoding usable output.
 _delivery = ContextVar("translation_delivery", default=False)
@@ -50,6 +47,8 @@ class TranslationHTTPClient(httpx.Client):
         self.admission = admission
 
     def send(self, request: httpx.Request, **kwargs) -> httpx.Response:
+        if _scheduled_request.get():
+            return self._send_attempt(request, **kwargs)
         reserved = _quota_tokens.get()
         admission = self.admission.acquire(reserved)
         response = None
@@ -75,11 +74,7 @@ class TranslationHTTPClient(httpx.Client):
                 _delivery.set(sample)
 
     def _send_attempt(self, request, **kwargs):
-        started = time.monotonic()
-        try:
-            return super().send(request, **kwargs)
-        finally:
-            _network_seconds.set(_network_seconds.get() + (time.monotonic() - started))
+        return super().send(request, **kwargs)
 
 
 def _is_retryable(error: Exception) -> bool:
@@ -187,40 +182,11 @@ def _request_tokens(messages, output_tokens):
     )
 
 
-def _batch_groups(prompt, target):
-    prefix, separator, payload = prompt.partition("## Here is the input:\n\n")
-    items = json.loads(payload)
-    sizes = {item["id"]: max(1, estimate_tokens(item["input"])) for item in items}
-    total = sum(sizes.values())
-    target = target or total
-    groups, group, used = [], [], 0
-    for item in items:
-        size = sizes[item["id"]]
-        if group and used + size > target:
-            groups.append(group)
-            group, used = [], 0
-        group.append(item)
-        used += size
-    if group:
-        groups.append(group)
-    return prefix + separator, items, sizes, total, groups
-
-
-def _batch_request(prompt, prefix, group, count, weight, total, budgets):
-    text = (
-        prompt
-        if len(group) == count
-        else prefix + json.dumps(group, ensure_ascii=False)
-    )
-    output_cap = budgets and min(
-        budgets[1], max(256, round(budgets[0] * weight / total))
-    )
-    return text, output_cap
-
-
 def _accepted_batch_source_tokens(prompt, reply, source_tokens):
     try:
-        _, _, sizes, total, _ = _batch_groups(prompt, None)
+        inputs = json.loads(prompt.split("## Here is the input:\n\n", 1)[1])
+        sizes = {item["id"]: max(1, estimate_tokens(item["input"])) for item in inputs}
+        total = sum(sizes.values())
         rows = json.loads(batch_reply(prompt, reply))
     except (IndexError, KeyError, ValueError, TypeError):
         return 0
@@ -259,7 +225,6 @@ class OpenAITranslator(BaseTranslator):
         )
         detected = getattr(settings, "_checked_output_option", ())
         self._output_option = detected[0] if detected else "max_completion_tokens"
-        self.batch_sizing = BatchSizing()
         self.checkpoint = (
             DocumentCheckpoint(settings._document_checkpoint)
             if settings._document_checkpoint
@@ -412,8 +377,6 @@ class OpenAITranslator(BaseTranslator):
             truncated = getattr(choice, "finish_reason", None) == "length"
             if truncated:
                 self.admission.count_truncation(batch=batch)
-            if batch:
-                _batch_truncated.set(truncated)
             tokens, estimated = _completion_tokens(
                 getattr(response, "usage", None), message
             )
@@ -447,7 +410,6 @@ class OpenAITranslator(BaseTranslator):
                 _delivery.reset(delivery_token)
 
     def _call_with_retry(self, call):
-        _network_seconds.set(0.0)
         attempt_token = _request_attempts.set(0)
         try:
             for attempt in range(1, _MAX_ATTEMPTS + 1):
@@ -518,182 +480,151 @@ class OpenAITranslator(BaseTranslator):
                 else estimate_tokens(prompt.split(SINGLE_INPUT, 1)[-1]),
             )
 
-        if self.checkpoint is None:
-            return self._call_with_retry(send)
-        if batch:
-            if rate_limit_params.get("adaptive_batch"):
-                return self._translate_batch(
-                    text, options, budgets, rate_limit_params["paragraph_token_count"]
-                )
-            return self._call_with_retry(send)
-        self.admission.count_fallback()
-        started = perf_counter()
-        try:
-            if (
-                self.model_budget is not None
-                and rate_limit_params.get("paragraph_token_count") is not None
-            ):
-                delivery = _delivery.set(False)
-                try:
-                    return self._translate_single(text, send)
-                finally:
-                    _delivery.reset(delivery)
-            return self._call_with_retry(send)
-        finally:
-            self.admission.record_fallback_time(perf_counter() - started)
+        return self._call_with_retry(send)
 
-    def _translate_batch(self, prompt, options, budgets, planned_input):
-        prefix, items, sizes, total, groups = _batch_groups(
-            prompt, self.batch_sizing.target
+    def document_request_tokens(self, prompt, output):
+        return _request_tokens([{"content": prompt}], output)
+
+    def document_single_parts(self, prompt, split_after_truncation=False):
+        budget = self.model_budget
+        if budget is None:
+            return [(prompt, None)]
+        limit = (
+            estimate_tokens(prompt.split(SINGLE_INPUT, 1)[-1]) // 2
+            if split_after_truncation
+            else None
         )
-        self.batch_sizing.record_split("adaptive_size", max(0, len(groups) - 1))
-        outputs = {}
-
-        def translate(group, recover):
-            weight = sum(sizes[item["id"]] for item in group)
-            text, quota = _batch_request(
-                prompt, prefix, group, len(items), weight, total, budgets
+        return [
+            (
+                part,
+                min(
+                    budget.output_tokens,
+                    budget.context_tokens - estimate_tokens(part) - 96,
+                ),
             )
-            _delivery.set(None)
-            _token_feedback.set((0, False))
-            _batch_truncated.set(False)
-            try:
-                response = self._call_with_retry(
-                    lambda: self._request(
-                        [{"role": "user", "content": text}],
-                        options,
-                        batch=True,
-                        output_tokens=quota,
-                        batch_tokens=round(planned_input * weight / total),
-                    ),
+            for part in split_single_prompt(prompt, budget, max_input=limit)
+        ]
+
+    def document_repair_parts(self, prompt):
+        instruction = (
+            "Return only the translated text. Copy every formula and formatting "
+            "placeholder exactly once, including its delimiters and ID.\n\n"
+        )
+        return self.document_single_parts(instruction + prompt)
+
+    def document_cached(self, prompt, keys, batch):
+        rows = (
+            self.checkpoint.load_paragraphs(keys)
+            if self.checkpoint
+            else [None] * len(keys)
+        )
+        saved = self.checkpoint.read_batch(prompt) if self.checkpoint else None
+        reply = saved[0] if saved else None
+        if saved is None and not self.ignore_cache:
+            reply = self.cache.get(prompt)
+        if batch and reply is not None:
+            reply = batch_reply(prompt, reply)
+        return rows, reply
+
+    def document_save(self, rows):
+        if self.checkpoint and rows:
+            self.checkpoint.save_paragraphs(rows)
+
+    def document_cache_reply(self, prompt, reply):
+        if not self.ignore_cache and reply.strip():
+            self.cache.set(prompt, reply)
+
+    def document_request(self, prompt, source_tokens, output, batch, permit, cost):
+        """Perform one HTTP attempt. Return retry and completeness signals to Rust."""
+        native = _scheduled_request.set(True)
+        batch_tokens = _batch_input_tokens.set(source_tokens if batch else None)
+        status, headers = None, None
+        option = self._output_option
+        options = self.options.copy()
+        if self.enable_json_mode and batch:
+            options["response_format"] = {"type": "json_object"}
+        if output and option:
+            options[option] = output
+        try:
+            self.admission.raise_if_stopped()
+            if batch:
+                self.admission.record_batch_request(source_tokens)
+            else:
+                self.admission.count_fallback()
+            response = self.client.chat.completions.with_raw_response.create(
+                model=self.model,
+                messages=[{"role": "user", "content": prompt}],
+                **options,
+            )
+            status, headers = response.status_code, response.headers
+            completion = response.parse()
+            self._record_usage(completion)
+            choice = completion.choices[0] if completion.choices else None
+            text = self._remove_cot_content(
+                (choice.message.content or "").strip() if choice else ""
+            ).strip()
+            truncated = choice is not None and choice.finish_reason == "length"
+            if truncated:
+                self.admission.count_truncation(batch=batch)
+            tokens, estimate = _completion_tokens(completion.usage, text)
+            if batch:
+                text = batch_reply(prompt, text)
+            elif text and SINGLE_INPUT in prompt:
+                source = prompt.split(SINGLE_INPUT, 1)[1]
+                text = (
+                    source[: len(source) - len(source.lstrip())]
+                    + text
+                    + source[len(source.rstrip()) :]
                 )
-            except openai.APITimeoutError:
-                response = "[]"
-            except openai.BadRequestError as error:
-                if str(error.code or "").lower() not in {
+            return "ok", text, None, truncated, tokens, estimate
+        except openai.APIError as error:
+            response = getattr(error, "response", None)
+            status = response.status_code if response is not None else None
+            headers = response.headers if response is not None else None
+            if response is not None and (reason := _terminal_response(response)):
+                self.admission.stop(reason)
+                raise RuntimeError(reason) from None
+            if isinstance(error, openai.BadRequestError):
+                if output and option and rejected_option(error, option):
+                    if self._output_option == option:
+                        self._output_option = (
+                            "max_tokens" if option == "max_completion_tokens" else None
+                        )
+                    return "retry", "", 0.0, False, 0, False
+                if "response_format" in options and rejected_option(
+                    error, "response_format"
+                ):
+                    self.enable_json_mode = False
+                    return "retry", "", 0.0, False, 0, False
+                if str(error.code or "").lower() in {
                     "context_length_exceeded",
                     "context_window_exceeded",
                 }:
-                    raise
-                response = "[]"
-            rows = json.loads(batch_reply(text, response))
-            accepted_weight = 0
-            for row in rows:
-                if row["output"] is not None:
-                    outputs[row["id"]] = row["output"]
-                    accepted_weight += sizes[row["id"]]
-            fraction = accepted_weight / weight
-            tokens, estimated = _token_feedback.get()
-            self.admission.record_result(
-                _delivery.get(),
-                tokens,
-                estimated=estimated,
-                accepted=fraction,
-                source_tokens=round(planned_input * accepted_weight / total),
-            )
-            if len(group) > 1:
-                self.batch_sizing.observe(
-                    weight,
-                    tokens * fraction,
-                    _network_seconds.get(),
-                    fraction,
-                    truncated=_batch_truncated.get(),
+                    return "split", "", None, False, 0, False
+            if _is_retryable(error):
+                retry_after = _retry_after(headers) if headers is not None else None
+                return (
+                    "retry",
+                    "",
+                    0.0 if status == 429 else retry_after,
+                    False,
+                    0,
+                    False,
                 )
-            if recover:
-                missing = [item for item in group if item["id"] not in outputs]
-                if len(missing) > 1:
-                    self.batch_sizing.record_split("missing_items_retry")
-                    # Retry only missing IDs. Reduce a completely failed request
-                    # before sending it back to the same model.
-                    if len(missing) == len(group):
-                        half = len(missing) // 2
-                        translate(missing[:half], False)
-                        translate(missing[half:], False)
-                    else:
-                        translate(missing, False)
-
-        try:
-            for group in groups:
-                translate(group, True)
-        except openai.APIError as error:
-            if not outputs or not _is_retryable(error):
-                raise
+            raise RuntimeError(f"模型请求失败（HTTP {status}）") from None
         finally:
-            # The outer checkpoint stores the canonical reply. Each actual HTTP
-            # request above has already contributed its useful-token feedback.
-            _delivery.set(None)
-            _token_feedback.set((0, False))
-        return json.dumps(
-            [{"id": item["id"], "output": outputs.get(item["id"])} for item in items],
-            ensure_ascii=False,
-        )
-
-    def dispatch_tokens(self, method, args, kwargs):
-        if method != "llm_translate" or not args or args[0] is None:
-            return None
-        prompt = args[0]
-        limit = (kwargs or {}).get("rate_limit_params") or {}
-        budgets = limit.get("output_token_budget")
-        if self.checkpoint is not None and self.checkpoint.has_reply(prompt):
-            return None
-        output = self.admission.batch_output_limit(*budgets) if budgets else None
-        if limit.get("adaptive_batch"):
-            prefix, items, sizes, total, groups = _batch_groups(
-                prompt, self.batch_sizing.target
+            self.admission.release(
+                permit,
+                status=status,
+                retry_after=_retry_after(headers) if status == 429 else None,
+                track_result=True,
+                quota_headers=headers,
+                reserved_tokens=cost,
             )
-            group = groups[0]
-            weight = sum(sizes[item["id"]] for item in group)
-            prompt, output = _batch_request(
-                prompt, prefix, group, len(items), weight, total, budgets
-            )
-        elif self.model_budget is not None and SINGLE_INPUT in prompt:
-            prompt = split_single_prompt(prompt, self.model_budget)[0]
-            output = self._single_output_cap(prompt)
-            if output < 1:
-                return None
-        return _request_tokens([{"content": prompt}], output)
-
-    def _single_output_cap(self, prompt):
-        return min(
-            self.model_budget.output_tokens,
-            self.model_budget.context_tokens - estimate_tokens(prompt) - 96,
-        )
-
-    def _translate_single(self, prompt, send):
-        budget = self.model_budget
-        framing, delimiter, _ = prompt.partition(SINGLE_INPUT)
-        if not delimiter:
-            return self._call_with_retry(send)
-        prefix_size = len(framing + delimiter)
-
-        def translate_part(part, split_on_truncation):
-            source = part[prefix_size:]
-            body = source.strip()
-            if not body:
-                return source
-            cap = self._single_output_cap(part)
-            if cap < 1:
-                raise ValueError("单段翻译超出模型上下文预算")
-            try:
-                translation = self._call_with_retry(lambda: send(part, cap))
-            except TruncatedTranslationError:
-                smaller = split_single_prompt(
-                    part, budget, max_input=estimate_tokens(source) // 2
-                )
-                if not split_on_truncation or len(smaller) == 1:
-                    raise
-                return "".join(translate_part(piece, False) for piece in smaller)
-            if not translation.strip():
-                raise ValueError("翻译服务返回了空片段")
-            return (
-                source[: len(source) - len(source.lstrip())]
-                + translation
-                + source[len(source.rstrip()) :]
-            )
-
-        return "".join(
-            translate_part(part, True) for part in split_single_prompt(prompt, budget)
-        )
+            if not batch:
+                self.admission.record_fallback_time(time.monotonic() - permit.started)
+            _batch_input_tokens.reset(batch_tokens)
+            _scheduled_request.reset(native)
 
     def llm_translate(self, text, ignore_cache=False, rate_limit_params=None):
         fetch = super().llm_translate

@@ -14,7 +14,6 @@ from functools import partial
 from logging.handlers import QueueHandler
 from pathlib import Path
 
-from babeldoc.format.pdf import high_level as babeldoc_high_level
 from babeldoc.format.pdf.high_level import async_translate as babeldoc_translate
 from babeldoc.format.pdf.translation_config import TranslationConfig as BabelDOCConfig
 from babeldoc.format.pdf.translation_config import (
@@ -22,9 +21,6 @@ from babeldoc.format.pdf.translation_config import (
 )
 from babeldoc.glossary import Glossary
 from babeldoc.main import create_progress_handler
-from babeldoc.rust_run_context import (
-    create_document_run_context as _babeldoc_run_context,
-)
 from rich.logging import RichHandler
 
 from pdf2zh_next.config.model import SettingsModel
@@ -32,31 +28,7 @@ from pdf2zh_next.desktop_assets import use_zh_font_family
 from pdf2zh_next.translation_profile import TranslationProfile
 from pdf2zh_next.translator import get_term_translator
 from pdf2zh_next.translator import get_translator
-from pdf2zh_next.translator.document_dispatch import DispatchLane
-from pdf2zh_next.translator.document_dispatch import DocumentDispatch
-from pdf2zh_next.translator.rate_limiter.adaptive import AdaptiveLimiter
 from pdf2zh_next.utils import asynchronize
-
-
-def _shared_document_run_context(config):
-    context = _babeldoc_run_context(config)
-    admission = getattr(config.translator, "admission", None)
-    if isinstance(admission, AdaptiveLimiter):
-        # Rust retains these dispatcher objects. Replace their executor endpoints
-        # before either can submit a translation callback.
-        context.dispatcher_b.pool.shutdown()
-        dispatch = DocumentDispatch(
-            context.dispatcher_a.pool,
-            admission,
-            getattr(config.translator, "dispatch_tokens", None),
-        )
-        context.dispatcher_a.pool = DispatchLane(dispatch, 0)
-        context.dispatcher_b.pool = DispatchLane(dispatch, 1)
-        config._zhiyi_single_admission = True
-    return context
-
-
-babeldoc_high_level.create_document_run_context = _shared_document_run_context
 
 
 # Custom exception classes for structured error handling
@@ -228,8 +200,9 @@ def _translate_wrapper(
                         config, "_zhiyi_batch_policy", None
                     )
                     metrics["batch_plan"] = getattr(config, "_zhiyi_batch_stats", None)
-                    if sizing := getattr(config.translator, "batch_sizing", None):
-                        metrics["batch_feedback"] = sizing.snapshot()
+                    metrics["batch_feedback"] = getattr(
+                        config, "_zhiyi_batch_feedback", None
+                    )
                 return metrics
 
             async def report_activity():
@@ -752,30 +725,13 @@ def create_babeldoc_config(settings: SettingsModel, file: Path) -> BabelDOCConfi
         babeldoc_config.paragraph_report = settings._paragraph_report
         checkpoint = getattr(translator, "checkpoint", None)
         marker = getattr(_rust_il, "ZHIYI_PAGE_BATCHING", 0)
-        if checkpoint is not None and marker >= 7:
-            preferred = translator.model_budget.batch_policy()
-            if marker == 7:
-                preferred.update(
-                    version=3,
-                    limits=(800, 1200, translator.model_budget.context_tokens),
-                )
-            policy = checkpoint.batch_policy(preferred)
-            if policy["version"] >= 4 and marker < 8:
-                raise RuntimeError("此翻译任务需要新版知译 BabelDOC 引擎才能安全继续。")
+        if checkpoint is not None:
+            if marker < 9:
+                raise RuntimeError("此翻译任务需要支持统一调度的知译 BabelDOC 引擎。")
+            policy = checkpoint.batch_policy(translator.model_budget.batch_policy())
             babeldoc_config._zhiyi_batch_limits = policy["limits"]
             babeldoc_config._zhiyi_batch_policy = policy
             logger.info("Desktop batch policy %s", policy)
-        elif checkpoint is not None and marker >= 4:
-            babeldoc_config._zhiyi_batch_limits = checkpoint.batch_limits(
-                _DESKTOP_BATCH_LIMITS
-            )
-            logger.warning(
-                "BabelDOC patch level %s uses the older desktop batch planner", marker
-            )
-        elif checkpoint is not None:
-            logger.warning(
-                "BabelDOC patch level %s has no desktop batch planner", marker
-            )
     return babeldoc_config
 
 

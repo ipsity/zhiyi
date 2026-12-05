@@ -2,10 +2,7 @@
 
 import os
 import re
-from collections import Counter
-from collections import deque
 from dataclasses import dataclass
-from threading import Lock
 from urllib.parse import urlsplit
 
 
@@ -60,68 +57,6 @@ class ModelBudget:
 def estimate_tokens(text: str) -> int:
     ascii_chars = sum(char.isascii() for char in text)
     return (ascii_chars + 2) // 3 + len(text) - ascii_chars
-
-
-class BatchSizing:
-    """Adjust the size of actual requests within the native planner's safe envelope."""
-
-    def __init__(self):
-        self._lock = Lock()
-        self._target = None
-        self._healthy = 0
-        self._samples = deque(maxlen=8)
-        self._batch_errors = deque(maxlen=8)
-        self._changes = Counter()
-
-    @property
-    def target(self):
-        with self._lock:
-            return self._target
-
-    def record_split(self, reason, count=1):
-        with self._lock:
-            if count:
-                self._changes[reason] += count
-
-    def snapshot(self):
-        with self._lock:
-            return {"target": self._target, "changes": dict(self._changes)}
-
-    def observe(self, size, effective_tokens, seconds, fraction, *, truncated):
-        with self._lock:
-            failed = truncated or fraction < 0.9
-            self._batch_errors.append(failed)
-            if failed:
-                self._changes["truncated" if truncated else "missing_output"] += 1
-                self._healthy = 0
-                # A single incomplete reply gets local repair. Shrink pending
-                # batches when almost no output survives or failures repeat.
-                if fraction > 0.5 and self._batch_errors.count(True) < 2:
-                    return
-                retained = min(0.9, max(2 / 3, fraction))
-                reduced = max(1, int(size * retained))
-                self._target = min(self._target or size, reduced)
-                self._changes["size_reduction"] += 1
-                return
-            if seconds > 0 and effective_tokens > 0:
-                rate = effective_tokens / seconds
-                smaller = [
-                    r
-                    for tokens, r in self._samples
-                    if size * 0.4 <= tokens <= size * 0.8
-                ]
-                self._samples.append((size, rate))
-                if len(smaller) >= 3 and rate < 0.8 * (sum(smaller) / len(smaller)):
-                    self._target = min(self._target or size, max(1, size * 3 // 4))
-                    self._healthy = 0
-                    self._changes["lower_effective_throughput"] += 1
-                    return
-            if self._target is not None and size >= self._target * 0.6:
-                self._healthy += 1
-                if self._healthy >= 4:
-                    self._target = max(self._target + 1, self._target * 5 // 4)
-                    self._healthy = 0
-                    self._changes["recovery_probe"] += 1
 
 
 SINGLE_INPUT = "\n\nNow translate the following text:\n\n"

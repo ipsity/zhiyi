@@ -90,6 +90,10 @@ class DocumentCheckpoint:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT)"
             )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS paragraphs "
+                "(key TEXT PRIMARY KEY, value TEXT NOT NULL, fallback INTEGER NOT NULL)"
+            )
 
     def connect(self):
         return sqlite3.connect(self.path, timeout=30, isolation_level=None)
@@ -189,6 +193,31 @@ class DocumentCheckpoint:
                 is not None
             )
 
+    def read_batch(self, prompt):
+        with closing(self.connect()) as db:
+            return db.execute(
+                "SELECT value FROM replies WHERE key=?", (self.key(prompt),)
+            ).fetchone()
+
+    def load_paragraphs(self, keys):
+        with closing(self.connect()) as db:
+            results = []
+            for key in keys:
+                row = db.execute(
+                    "SELECT value, fallback FROM paragraphs WHERE key=?",
+                    (self.key(key),),
+                ).fetchone()
+                results.append((row[0], bool(row[1])) if row else None)
+            return results
+
+    def save_paragraphs(self, rows):
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            db.executemany(
+                "INSERT OR REPLACE INTO paragraphs VALUES (?,?,?)",
+                ((self.key(key), text, fallback) for key, text, fallback in rows),
+            )
+
     def translate(self, prompt, batch, fetch, report_fraction):
         key = self.key(prompt)
         with closing(self.connect()) as db:
@@ -219,7 +248,7 @@ class DocumentCheckpoint:
             db.execute("INSERT OR REPLACE INTO replies VALUES (?,?)", (key, reply))
         return reply
 
-    def reconcile(self, tracking: Path):
+    def reconcile(self, tracking: Path, *, invalidate_replies=True):
         report = json.loads(tracking.read_text(encoding="utf-8"))
         total = 0
         pending = []
@@ -247,7 +276,7 @@ class DocumentCheckpoint:
                         )
                         pending.append(paragraph_id)
                         db.execute("INSERT INTO pending VALUES (?)", (paragraph_id,))
-                        if not attempts:
+                        if not attempts or not invalidate_replies:
                             continue
                         batch_key = self.key(attempts[0]["input"])
                         # Reject only this item on replay. Native fallback will

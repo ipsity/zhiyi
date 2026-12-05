@@ -1,4 +1,4 @@
-"""Build the pinned BabelDOC wheel with Zhiyi's page batching patch."""
+"""Build the pinned BabelDOC wheel with Zhiyi's document scheduler patch."""
 
 import argparse
 import os
@@ -53,8 +53,8 @@ def main() -> None:
         env["GIT_CEILING_DIRECTORIES"] = str(tmp)
         subprocess.run([git, "apply", str(patch)], cwd=checkout, env=env, check=True)
         bridge = checkout / "rust" / "py_bridge" / "src" / "lib.rs"
-        if "ZHIYI_PAGE_BATCHING" not in bridge.read_text(encoding="utf-8"):
-            raise RuntimeError("The page batching patch was not applied.")
+        if '"ZHIYI_PAGE_BATCHING", 9' not in bridge.read_text(encoding="utf-8"):
+            raise RuntimeError("The document scheduler patch was not applied.")
         env.setdefault("CARGO_TARGET_DIR", str(ROOT / "build" / "babeldoc-native"))
         if sys.platform == "win32" and not env.get("CFLAGS_x86_64_pc_windows_msvc"):
             # Match BabelDOC's Windows build, which supplies zlib headers for FreeType.

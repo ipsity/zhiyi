@@ -77,8 +77,13 @@ def _create_translator_instance(
 
             # Health check: perform a short translation ignoring cache to validate translator availability
             checkpoint = getattr(translator, "checkpoint", None)
-            if admission is None and (
-                checkpoint is None or not checkpoint.has_replies()
+            scheduled_document = settings._paragraph_report and isinstance(
+                translator_config, OpenAISettings
+            )
+            if (
+                not scheduled_document
+                and admission is None
+                and (checkpoint is None or not checkpoint.has_replies())
             ):
                 translator.translate("Hello", ignore_cache=True)
             return translator, recommended_qps, recommended_pool_max_workers

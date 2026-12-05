@@ -4,7 +4,6 @@ import logging
 import re
 import time
 from collections import deque
-from contextvars import ContextVar
 from dataclasses import dataclass
 from math import ceil
 from statistics import median
@@ -15,19 +14,11 @@ from typing import NamedTuple
 logger = logging.getLogger(__name__)
 MAX_ADAPTIVE_REQUESTS = 32
 _INITIAL_CONCURRENCY = 4
-dispatch_reservation = ContextVar("translation_dispatch_reservation", default=None)
 
 
 class Admission(NamedTuple):
     generation: int
     started: float
-
-
-@dataclass
-class DispatchReservation:
-    limiter: "AdaptiveLimiter"
-    tokens: int
-    pending: bool = True
 
 
 @dataclass
@@ -55,8 +46,6 @@ class AdaptiveLimiter:
         self._stop_reason = ""
         self._active = 0
         self._active_tokens = 0
-        self._reserved = 0
-        self._reserved_tokens = 0
         self._dispatch_admissions = 0
         self._quota_windows = {}
         self._minute_limits = (requests_per_minute, tokens_per_minute)
@@ -75,7 +64,6 @@ class AdaptiveLimiter:
         self._last_response = None
         self._successes = 0
         self._consecutive_429 = 0
-        self._queue = deque()
         self._first_request = None
         self._last_completion = None
         self._latencies = deque(maxlen=128)
@@ -93,17 +81,6 @@ class AdaptiveLimiter:
     @property
     def maximum(self) -> int:
         return self._maximum
-
-    @property
-    def condition(self):
-        return self._condition
-
-    def reservation_delay(self, tokens):
-        now = time.monotonic()
-        if self._next_waiter(now) is not None:
-            return None
-        ready = self._ready_at(now, tokens)
-        return max(0.001, ready - now) if ready != float("inf") else None
 
     def stop(self, reason: str) -> None:
         with self._condition:
@@ -123,9 +100,10 @@ class AdaptiveLimiter:
             self._retry_wait += time.monotonic() - started
         self.raise_if_stopped()
 
-    def count_retry(self) -> None:
+    def count_retry(self, delay: float = 0.0) -> None:
         with self._condition:
             self._retries += 1
+            self._retry_wait += delay
 
     def count_fallback(self) -> None:
         with self._condition:
@@ -159,29 +137,20 @@ class AdaptiveLimiter:
             self._dispatch_waiting = waiting
             self._peak_dispatch_waiting = max(self._peak_dispatch_waiting, waiting)
 
-    def try_reserve(self, tokens: int):
+    def try_start(
+        self, tokens: int, wait: float = 0.0
+    ) -> tuple[Admission | None, float]:
+        """Make one nonblocking admission decision for the document scheduler."""
         with self._condition:
             self.raise_if_stopped()
-            now = time.monotonic()
             self._check_token_limit(tokens)
-            if self._ready_at(now, tokens) > now or self._next_waiter(now) is not None:
-                return None
-            reservation = DispatchReservation(self, tokens)
-            self._reserved += 1
-            self._reserved_tokens += tokens
-            return reservation
-
-    def _drop_reservation(self, reservation) -> None:
-        if reservation.pending:
-            reservation.pending = False
-            self._reserved -= 1
-            self._reserved_tokens -= reservation.tokens
-            self._condition.notify_all()
-
-    def discard_reservation(self, reservation) -> None:
-        if reservation is not None:
-            with self._condition:
-                self._drop_reservation(reservation)
+            now = time.monotonic()
+            delay = self._ready_at(now, tokens) - now
+            if delay > 0:
+                return None, delay
+            self._dispatch_admissions += 1
+            self._dispatch_wait += wait
+            return self._begin(now, now, tokens), 0.0
 
     def _check_token_limit(self, tokens):
         if self._minute_limits[1] and tokens > self._minute_limits[1]:
@@ -194,15 +163,9 @@ class AdaptiveLimiter:
             raise ValueError("翻译请求预估 Token 超过服务商配额")
 
     def _ready_at(self, now: float, tokens: int):
-        if self._active + self._reserved >= self.limit:
+        if self._active >= self.limit:
             return float("inf")
         return max(self._cooldown_until, self._quota_ready_at(now, tokens))
-
-    def _next_waiter(self, now):
-        return next(
-            (ticket for ticket in self._queue if self._ready_at(now, ticket[1]) <= now),
-            None,
-        )
 
     def _quota_ready_at(self, now: float, tokens: int) -> float:
         ready_at = now
@@ -212,16 +175,13 @@ class AdaptiveLimiter:
                 window.remaining = window.capacity
                 window.resets_at = now + window.interval
             cost = 1 if resource == "requests" else tokens
-            reserved = (
-                self._reserved if resource == "requests" else self._reserved_tokens
-            )
-            if window.remaining - reserved < cost:
+            if window.remaining < cost:
                 ready_at = max(ready_at, window.resets_at)
         while self._minute_starts and self._minute_starts[0][0] <= now - 60:
             self._minute_tokens -= self._minute_starts.popleft()[1]
         rpm, tpm = self._minute_limits
-        if (rpm and len(self._minute_starts) + self._reserved >= rpm) or (
-            tpm and self._minute_tokens + self._reserved_tokens + tokens > tpm
+        if (rpm and len(self._minute_starts) >= rpm) or (
+            tpm and self._minute_tokens + tokens > tpm
         ):
             ready_at = (
                 max(ready_at, self._minute_starts[0][0] + 60)
@@ -263,10 +223,6 @@ class AdaptiveLimiter:
             self._quota_windows[resource] = _QuotaWindow(
                 balance, now + delay, capacity, interval
             )
-
-    def record_dispatch(self, batch_wait: float) -> None:
-        with self._condition:
-            self._dispatch_wait += batch_wait
 
     def record_batch_request(self, tokens: int) -> None:
         with self._condition:
@@ -353,43 +309,22 @@ class AdaptiveLimiter:
             }
 
     def acquire(self, tokens: int = 1) -> Admission:
+        """Compatibility for separate translator calls outside the Rust document loop."""
         queued_at = time.monotonic()
         with self._condition:
-            self.raise_if_stopped()
-            self._check_token_limit(tokens)
-            reservation = dispatch_reservation.get()
-            if reservation and reservation.limiter is self and reservation.pending:
-                self._drop_reservation(reservation)
-                if (
-                    tokens <= reservation.tokens
-                    and self._ready_at(queued_at, tokens) <= queued_at
-                ):
-                    self._dispatch_admissions += 1
-                    return self._begin(queued_at, queued_at, tokens)
             self._waiting += 1
-            ticket = (object(), tokens)
-            self._queue.append(ticket)
             try:
                 while True:
                     self.raise_if_stopped()
                     self._check_token_limit(tokens)
-                    self._peak_waiting = max(
-                        self._peak_waiting,
-                        self._waiting - int(self._active < self.limit),
-                    )
                     now = time.monotonic()
                     delay = self._ready_at(now, tokens) - now
-                    if delay > 0:
-                        self._condition.wait(min(delay, 60.0))
-                        continue
-                    if self._next_waiter(now) is not ticket:
-                        self._condition.wait()
-                        continue
-                    return self._begin(now, queued_at, tokens)
+                    if delay <= 0:
+                        return self._begin(now, queued_at, tokens)
+                    self._peak_waiting = max(self._peak_waiting, self._waiting)
+                    self._condition.wait(min(delay, 60))
             finally:
                 self._waiting -= 1
-                self._queue.remove(ticket)
-                self._condition.notify_all()
 
     def _begin(self, now, queued_at, tokens):
         if not self._active:
