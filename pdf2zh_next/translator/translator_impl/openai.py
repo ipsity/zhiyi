@@ -31,8 +31,8 @@ _batch_input_tokens = ContextVar("translation_batch_input_tokens", default=None)
 _quota_tokens = ContextVar("translation_quota_tokens", default=1)
 _request_attempts = ContextVar("translation_request_attempts", default=None)
 _batch_truncated = ContextVar("translation_batch_truncated", default=False)
-# False selects transport-level feedback; a desktop call supplies its usable
-# item count once the batch response has been decoded.
+# False selects transport-level success counting for non-translation calls.
+# Translation calls report success after decoding usable output.
 _delivery = ContextVar("translation_delivery", default=False)
 _token_feedback = ContextVar("translation_token_feedback", default=(0, False))
 _RETRYABLE_STATUS_CODES = frozenset({408, 409, 425, 429})
@@ -225,7 +225,7 @@ def _accepted_batch_source_tokens(prompt, reply, source_tokens):
     except (IndexError, KeyError, ValueError, TypeError):
         return 0
     accepted = sum(sizes[row["id"]] for row in rows if row["output"] is not None)
-    return round((source_tokens or total) * accepted / total) if total else 0
+    return max(1, round((source_tokens or total) * accepted / total)) if accepted else 0
 
 
 class OpenAITranslator(BaseTranslator):
@@ -290,18 +290,34 @@ class OpenAITranslator(BaseTranslator):
             settings.translate_engine_settings.openai_send_reasoning_effort
         )
         self.extra_body = settings.translate_engine_settings._openai_extra_body
+        self.model = settings.translate_engine_settings.openai_model
+        suppress_thinking = (
+            self.model_budget is not None
+            and self.client.base_url.host == "api.llm.ustc.edu.cn"
+            and self.model == "deepseek-flash-2"
+        )
+        if suppress_thinking:
+            self.extra_body = {
+                **(self.extra_body or {}),
+                "thinking": {"type": "disabled"},
+            }
+            if self.checkpoint is not None:
+                self.checkpoint.invalidate_empty_thinking_batches()
 
         if self.send_temperature and self.temperature:
             self.add_cache_impact_parameters("temperature", self.temperature)
             self.options["temperature"] = float(self.temperature)
-        if self.send_reasoning_effort and self.reasoning_effort:
+        if (
+            self.send_reasoning_effort
+            and self.reasoning_effort
+            and not suppress_thinking
+        ):
             self.add_cache_impact_parameters("reasoning_effort", self.reasoning_effort)
             self.options["reasoning_effort"] = self.reasoning_effort
         if self.extra_body:
             self.add_cache_impact_parameters("extra_body", self.extra_body)
             self.options["extra_body"] = self.extra_body
 
-        self.model = settings.translate_engine_settings.openai_model
         self.add_cache_impact_parameters("model", self.model)
         self.add_cache_impact_parameters("prompt", self.prompt(""))
         self.token_count = AtomicInteger()
@@ -402,12 +418,14 @@ class OpenAITranslator(BaseTranslator):
                 getattr(response, "usage", None), message
             )
             if standalone:
-                accepted = float(bool(message) and not truncated)
+                accepted = float(bool(message.strip()) and not truncated)
                 useful = round(source_tokens * accepted)
                 if batch:
                     useful = _accepted_batch_source_tokens(
                         messages[-1]["content"], message, batch_tokens
                     )
+                    if not useful:
+                        accepted = 0
                 self.admission.record_result(
                     _delivery.get(),
                     tokens,

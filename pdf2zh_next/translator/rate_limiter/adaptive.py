@@ -420,7 +420,6 @@ class AdaptiveLimiter:
         reserved_tokens: int = 1,
     ):
         with self._condition:
-            backlog = bool(self._waiting or self._dispatch_waiting)
             self._active -= 1
             self._active_tokens -= reserved_tokens
             if not self._active:
@@ -445,22 +444,25 @@ class AdaptiveLimiter:
                 self._rate_limits += 1
                 if not self._stopped.is_set():
                     self._on_rate_limit(now, retry_after)
-            elif (
-                successful
-                and admission.generation == self._generation
-                and not self._stopped.is_set()
-            ):
-                self._consecutive_429 = 0
-                if not self._fixed and self.limit < self._maximum:
-                    self._successes = min(self.limit, self._successes + 1)
-                    if backlog and self._successes == self.limit:
-                        self._successes = 0
-                        self._set_limit(
-                            min(self._maximum, (3 * self.limit + 1) // 2),
-                            "completed concurrency-sized success count",
-                        )
+            elif successful and not track_result:
+                self._on_success(admission)
             self._condition.notify_all()
-            return True if successful and track_result else None
+            return admission if successful and track_result else None
+
+    def _on_success(self, admission: Admission) -> None:
+        if admission.generation != self._generation or self._stopped.is_set():
+            return
+        self._consecutive_429 = 0
+        if not self._fixed and self.limit < self._maximum:
+            self._successes = min(self.limit, self._successes + 1)
+            if (
+                self._waiting or self._dispatch_waiting
+            ) and self._successes == self.limit:
+                self._successes = 0
+                self._set_limit(
+                    min(self._maximum, (3 * self.limit + 1) // 2),
+                    "completed concurrency-sized success count",
+                )
 
     def _on_rate_limit(self, now: float, retry_after: float | None) -> None:
         # Requests already in flight can finish, but their results must not
@@ -479,7 +481,7 @@ class AdaptiveLimiter:
 
     def record_result(
         self,
-        feedback,
+        feedback: Admission | None,
         tokens: int,
         *,
         estimated: bool = False,
@@ -495,6 +497,9 @@ class AdaptiveLimiter:
             self._effective_requests += int(source_tokens > 0)
             if estimated:
                 self._estimated_tokens += tokens
+            if accepted > 0 or source_tokens > 0:
+                self._on_success(feedback)
+                self._condition.notify_all()
 
     def _set_limit(self, limit: int, reason: str) -> None:
         previous = self.limit

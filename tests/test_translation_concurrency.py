@@ -1,3 +1,4 @@
+import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
@@ -83,7 +84,9 @@ def test_sdk_retry_reenters_rate_limiter(monkeypatch):
     assert gate.snapshot()["attempts"] == 2
 
 
-def _make_translator(*, adaptive=False, checkpoint=None) -> OpenAITranslator:
+def _make_translator(
+    *, adaptive=False, checkpoint=None, admission=None
+) -> OpenAITranslator:
     settings = SettingsModel(
         translate_engine_settings=OpenAISettings(
             openai_base_url="https://test.invalid",
@@ -94,7 +97,7 @@ def _make_translator(*, adaptive=False, checkpoint=None) -> OpenAITranslator:
     )
     settings._document_checkpoint = checkpoint
     return OpenAITranslator(
-        settings, None, admission=AdaptiveLimiter(4, fixed=not adaptive)
+        settings, None, admission=admission or AdaptiveLimiter(4, fixed=not adaptive)
     )
 
 
@@ -103,6 +106,48 @@ def _completion(text: str = "译文"):
         usage=None,
         choices=[SimpleNamespace(message=SimpleNamespace(content=text))],
     )
+
+
+@pytest.mark.parametrize(
+    ("base_url", "model", "disabled"),
+    [
+        ("https://api.llm.ustc.edu.cn/v1", "deepseek-flash-2", True),
+        ("https://api.llm.ustc.edu.cn/v1", "other-model", False),
+        ("https://test.invalid/v1", "deepseek-flash-2", False),
+    ],
+)
+def test_desktop_thinking_option_is_scoped_to_verified_profile(
+    monkeypatch, tmp_path, base_url, model, disabled
+):
+    settings = SettingsModel(
+        translate_engine_settings=OpenAISettings(
+            openai_base_url=base_url,
+            openai_api_key="test",
+            openai_model=model,
+            openai_reasoning_effort="high",
+            openai_send_reasoning_effort=True,
+        ),
+    )
+    settings._paragraph_report = tmp_path / "tracking.json"
+    settings.translate_engine_settings._openai_extra_body = {"custom": True}
+    bodies = []
+
+    def send(_client, request, **_kwargs):
+        bodies.append(json.loads(request.content))
+        return httpx.Response(
+            200, request=request, json={"choices": [{"message": {"content": "译文"}}]}
+        )
+
+    monkeypatch.setattr(httpx.Client, "send", send)
+    translator = OpenAITranslator(settings, None)
+    with translator.client:
+        assert translator.do_llm_translate("source") == "译文"
+
+    [body] = bodies
+    assert body["custom"] is True
+    assert settings.translate_engine_settings._openai_extra_body == {"custom": True}
+    assert body.get("thinking") == ({"type": "disabled"} if disabled else None)
+    assert body.get("reasoning_effort") == (None if disabled else "high")
 
 
 def test_waiters_do_not_reserve_future_qps_slots():

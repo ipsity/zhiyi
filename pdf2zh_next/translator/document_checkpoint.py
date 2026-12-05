@@ -98,6 +98,34 @@ class DocumentCheckpoint:
         with closing(self.connect()) as db:
             return db.execute("SELECT 1 FROM replies LIMIT 1").fetchone() is not None
 
+    def invalidate_empty_thinking_batches(self) -> None:
+        """Retry batches that cached no translations before thinking was disabled."""
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            marked = db.execute(
+                "INSERT OR IGNORE INTO metadata VALUES "
+                "('ustc_deepseek_flash_2_thinking_disabled', '1')"
+            )
+            if not marked.rowcount:
+                return
+            rejected = []
+            for key, value in db.execute(
+                "SELECT key, value FROM replies WHERE value LIKE '[{\"id\":%'"
+            ):
+                try:
+                    rows = json.loads(value)
+                except ValueError:
+                    continue
+                if rows and all(
+                    isinstance(row, dict)
+                    and row.keys() == {"id", "output"}
+                    and type(row["id"]) is int
+                    and row["output"] is None
+                    for row in rows
+                ):
+                    rejected.append((key,))
+            db.executemany("UPDATE replies SET value=NULL WHERE key=?", rejected)
+
     def batch_limits(
         self, preferred: tuple[int, int, int] | None
     ) -> tuple[int, int, int] | None:

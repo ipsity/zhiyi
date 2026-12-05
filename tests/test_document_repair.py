@@ -121,6 +121,74 @@ def test_truncated_completion_keeps_valid_batch_rows_but_rejects_single(
     assert tr.admission.snapshot()["truncated_responses"] == 2
 
 
+@pytest.mark.parametrize("with_checkpoint", [False, True])
+def test_aimd_growth_requires_usable_translation(
+    monkeypatch, tmp_path, with_checkpoint
+):
+    gate = AdaptiveLimiter(32)
+    translator = _make_translator(
+        admission=gate, checkpoint=tmp_path / "run.sqlite" if with_checkpoint else None
+    )
+    gate.dispatch_state(waiting=1, running=0)
+    replies = iter(
+        [("length", None), ("stop", "invalid batch")] * 2
+        + [("stop", "译文")] * 3
+        + [("length", '[{"id":0,"output":"有效译文"},')]
+    )
+
+    def send(_client, request, **_kwargs):
+        finish, content = next(replies)
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "choices": [{"finish_reason": finish, "message": {"content": content}}]
+            },
+        )
+
+    monkeypatch.setattr(httpx.Client, "send", send)
+    params = {"request_json_mode": True}
+    with translator.client:
+        for size in range(1, 5):
+            translator.llm_translate(batch(size), True, params)
+        assert gate.snapshot()["effective_requests"] == 0
+        assert gate.limit == 4
+        for index in range(3):
+            translator.llm_translate(f"Source paragraph {index}", True)
+        assert gate.limit == 4
+        reply = translator.llm_translate(batch(5), True, params)
+
+    assert [row["output"] for row in json.loads(reply)] == ["有效译文"] + [None] * 4
+    assert gate.snapshot()["effective_requests"] == 4
+    assert gate.limit == 6
+
+
+def test_resume_retries_only_empty_batches_when_disabling_thinking(tmp_path):
+    checkpoint = DocumentCheckpoint(tmp_path / "run.sqlite")
+    limits = (800, 1200, 4096)
+    assert checkpoint.batch_limits(limits) == limits
+    report = Mock()
+    checkpoint.translate(batch(2), True, Mock(return_value="[]"), report)
+    partial = checkpoint.translate(
+        batch(3), True, Mock(return_value='[{"id":0,"output":"译文"}]'), report
+    )
+    checkpoint.translate("one paragraph", False, Mock(return_value="单段译文"), report)
+
+    checkpoint.invalidate_empty_thinking_batches()
+    assert not checkpoint.has_reply(batch(2))
+    fetch = Mock(return_value="[]")
+    checkpoint.translate(batch(2), True, fetch, report)
+    fetch.assert_called_once_with(True)
+    fetch.reset_mock()
+    assert checkpoint.translate(batch(3), True, fetch, report) == partial
+    assert checkpoint.translate("one paragraph", False, fetch, report) == "单段译文"
+    assert checkpoint.batch_limits((950, 1300, 4096)) == limits
+
+    checkpoint.invalidate_empty_thinking_batches()
+    checkpoint.translate(batch(2), True, fetch, report)
+    fetch.assert_not_called()
+
+
 def test_resume_pins_batch_plan_and_adopts_no_merge_for_legacy_replies(tmp_path):
     saved = DocumentCheckpoint(tmp_path / "saved.sqlite")
     assert saved.batch_limits((800, 1200, 4096)) == (800, 1200, 4096)
