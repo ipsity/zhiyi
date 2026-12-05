@@ -231,13 +231,34 @@ def test_aimd_growth_requires_success_count_and_backlog():
         assert limiter.limit == expected
 
 
+def test_request_scope_429_does_not_reduce_global_concurrency():
+    limiter = AdaptiveLimiter()
+    limiter.dispatch_state(10, 0)
+    for _ in range(4):
+        limiter.release(limiter.acquire(), status=200)
+    assert limiter.limit == 6
+
+    limiter.release(
+        limiter.acquire(), status=429, retry_after=60, rate_limit_scope="request"
+    )
+    stats = limiter.snapshot()
+    assert stats["limit"] == 6
+    assert stats["http_429"] == 1
+    assert stats["http_429_request_scope"] == 1
+    assert stats["http_429_shared_scope"] == 0
+    assert stats["consecutive_429"] == 0
+    assert stats["cooldown_seconds"] == 0
+
+
 def test_429_returns_to_last_stable_concurrency():
     limiter = AdaptiveLimiter()
     limiter.dispatch_state(10, 0)
     for _ in range(4):
         limiter.release(limiter.acquire(), status=200)
     assert limiter.limit == 6
-    limiter.release(limiter.acquire(), status=429, retry_after=60)
+    limiter.release(
+        limiter.acquire(), status=429, retry_after=60, rate_limit_scope="model"
+    )
     assert limiter.limit == 4
     assert limiter.snapshot()["cooldown_seconds"] == 0
     assert limiter.try_start(1)[0] is not None
@@ -248,7 +269,7 @@ def test_recovered_success_resets_streak_and_counts_toward_growth(monkeypatch):
     limiter = AdaptiveLimiter()
     limiter.dispatch_state(10, 0)
     bad, in_flight = limiter.acquire(), limiter.acquire()
-    limiter.release(bad, status=429)
+    limiter.release(bad, status=429, rate_limit_scope="model")
     limiter.release(in_flight, status=200)
     assert limiter.limit == 3
     assert limiter.snapshot()["consecutive_429"] == 1
@@ -261,7 +282,7 @@ def test_recovered_success_resets_streak_and_counts_toward_growth(monkeypatch):
     assert limiter.limit == 3
     limiter.release(limiter.acquire(), status=200)
     assert limiter.limit == 5
-    limiter.release(limiter.acquire(), status=429)
+    limiter.release(limiter.acquire(), status=429, rate_limit_scope="model")
     assert limiter.limit == 3
     assert limiter.snapshot()["cooldown_seconds"] == 0
 
@@ -524,7 +545,7 @@ def test_same_wave_429_only_penalizes_once(monkeypatch):
     gate = AdaptiveLimiter()
     permits = [gate.acquire() for _ in range(4)]
     for permit in permits:
-        gate.release(permit, status=429)
+        gate.release(permit, status=429, rate_limit_scope="model")
     assert gate.limit == 3
     assert gate.snapshot()["http_429"] == 4
     assert gate.snapshot()["consecutive_429"] == 1
