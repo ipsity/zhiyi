@@ -82,6 +82,13 @@ class AdaptiveLimiter:
         self._rate_limits = self._retries = self._fallbacks = 0
         self._truncated = 0
         self._batch_truncated = 0
+        self._request_rate_limits = self._shared_rate_limits = 0
+        self._batch_json_parse_errors = 0
+        self._batch_partial_json_recoveries = 0
+        self._batch_missing_items = 0
+        self._batch_duplicate_items = 0
+        self._batch_empty_outputs = 0
+        self._batch_unexpected_items = 0
         self._server_errors = self._transport_errors = 0
         self._tokens = self._estimated_tokens = 0
         self._accepted_tokens = 0
@@ -148,6 +155,24 @@ class AdaptiveLimiter:
         with self._condition:
             self._truncated += 1
             self._batch_truncated += int(batch)
+
+    def record_batch_reply_diagnostics(self, diagnostics: dict) -> None:
+        """Accumulate structural problems found while normalizing a batch reply."""
+        with self._condition:
+            self._batch_json_parse_errors += int(
+                diagnostics.get("batch_json_parse_errors", 0)
+            )
+            self._batch_partial_json_recoveries += int(
+                diagnostics.get("batch_partial_json_recoveries", 0)
+            )
+            self._batch_missing_items += int(diagnostics.get("batch_missing_items", 0))
+            self._batch_duplicate_items += int(
+                diagnostics.get("batch_duplicate_items", 0)
+            )
+            self._batch_empty_outputs += int(diagnostics.get("batch_empty_outputs", 0))
+            self._batch_unexpected_items += int(
+                diagnostics.get("batch_unexpected_items", 0)
+            )
 
     def batch_output_limit(self, initial: int, ceiling: int) -> int:
         """Widen output after truncation within the planner's context ceiling."""
@@ -265,7 +290,15 @@ class AdaptiveLimiter:
                 else None,
                 "failed_attempts": self._failures_total,
                 "http_429": self._rate_limits,
+                "http_429_request_scope": self._request_rate_limits,
+                "http_429_shared_scope": self._shared_rate_limits,
                 "consecutive_429": self._consecutive_429,
+                "batch_json_parse_errors": self._batch_json_parse_errors,
+                "batch_partial_json_recoveries": self._batch_partial_json_recoveries,
+                "batch_missing_items": self._batch_missing_items,
+                "batch_duplicate_items": self._batch_duplicate_items,
+                "batch_empty_outputs": self._batch_empty_outputs,
+                "batch_unexpected_items": self._batch_unexpected_items,
                 "http_5xx": self._server_errors,
                 "transport_errors": self._transport_errors,
                 "retries": self._retries,
@@ -364,14 +397,19 @@ class AdaptiveLimiter:
             successful = status is not None and 200 <= status < 300
             if status == 429:
                 self._rate_limits += 1
-                if not self._stopped.is_set():
-                    if (
-                        rate_limit_scope in {"api-key", "model", "account"}
-                        and retry_after is not None
-                    ):
+                shared_scope = rate_limit_scope in {"api-key", "model", "account"}
+                if shared_scope:
+                    self._shared_rate_limits += 1
+                else:
+                    self._request_rate_limits += 1
+                if not self._stopped.is_set() and shared_scope:
+                    if retry_after is not None:
                         with _scope_lock:
                             state = self._scopes[rate_limit_scope]
                             state.until = max(state.until, now + retry_after)
+                    # Only a provider-confirmed shared quota can change the
+                    # document-wide concurrency limit. Unscoped 429s are
+                    # retried by their owning task in the request scheduler.
                     self._on_rate_limit(admission, now, retry_after)
             elif successful and not track_result:
                 self._on_success(admission)
@@ -397,7 +435,8 @@ class AdaptiveLimiter:
     def _on_rate_limit(
         self, admission: Admission, now: float, retry_after: float | None
     ) -> None:
-        # Requests already in flight can finish, but their results must not
+        # Called only for provider-confirmed shared limits. Requests already
+        # in flight can finish, but their results must not
         # erase the 429 streak or refill the success count for a new wave.
         if admission.generation != self._generation:
             return

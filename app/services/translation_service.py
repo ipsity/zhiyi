@@ -53,6 +53,68 @@ def _checkpoint_options(translation):
     return json.dumps(legacy_options, ensure_ascii=False, separators=(",", ":"))
 
 
+def _paragraph_diagnostics(report_path: Path) -> dict:
+    """Summarize paragraph-level fallback causes from BabelDOC tracking."""
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    result = {
+        "fallback_paragraphs": 0,
+        "quality_rejections": 0,
+        "placeholder_failures": 0,
+        "paragraph_translation_errors": 0,
+    }
+    quality_markers = (
+        "same as input",
+        "too long or too short",
+        "edit distance is too small",
+    )
+    seen = set()
+    for kind in ("page", "cross_page", "cross_column"):
+        for group_index, group in enumerate(report.get(kind, [])):
+            for item_index, item in enumerate(group.get("paragraph", [])):
+                attempts = item.get("llm_translate_trackers") or []
+                if not attempts:
+                    continue
+                identity = item.get("paragraph_id") or (
+                    kind,
+                    group_index,
+                    item.get("multi_paragraph_id"),
+                    item.get("multi_paragraph_index", item_index),
+                )
+                if identity in seen:
+                    continue
+                seen.add(identity)
+                last = attempts[-1]
+                result["fallback_paragraphs"] += int(
+                    any(
+                        bool(attempt.get("fallback_to_translate"))
+                        for attempt in attempts
+                    )
+                )
+                errors = [
+                    str(attempt.get("error_message") or "").lower()
+                    for attempt in attempts
+                ]
+                result["quality_rejections"] += int(
+                    any(
+                        any(marker in error for marker in quality_markers)
+                        for error in errors
+                    )
+                )
+                output = item.get("output")
+                result["placeholder_failures"] += int(
+                    bool(output and str(output).strip())
+                    and not bool(last.get("placeholder_full_match"))
+                    and not any(
+                        any(marker in error for marker in quality_markers)
+                        for error in errors
+                    )
+                )
+                result["paragraph_translation_errors"] += int(
+                    any(error for error in errors)
+                )
+    return result
+
+
 class TranslationService:
     def __init__(self, *, fixed_concurrency: int | None = None) -> None:
         if (
@@ -231,6 +293,9 @@ class TranslationService:
                 run_metrics.append(
                     {
                         **finish.get("request_metrics", {}),
+                        **await asyncio.to_thread(
+                            _paragraph_diagnostics, settings._paragraph_report
+                        ),
                         "pending_paragraphs": len(pending),
                     }
                 )

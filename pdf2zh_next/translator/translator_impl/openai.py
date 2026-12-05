@@ -13,6 +13,7 @@ from pdf2zh_next.translator.base_rate_limiter import BaseRateLimiter
 from pdf2zh_next.translator.base_translator import BaseTranslator
 from pdf2zh_next.translator.document_checkpoint import DocumentCheckpoint
 from pdf2zh_next.translator.document_checkpoint import batch_reply
+from pdf2zh_next.translator.document_checkpoint import batch_reply_diagnostics
 from pdf2zh_next.translator.model_budget import SINGLE_INPUT
 from pdf2zh_next.translator.model_budget import ModelBudget
 from pdf2zh_next.translator.model_budget import estimate_tokens
@@ -413,6 +414,10 @@ class OpenAITranslator(BaseTranslator):
             truncated = getattr(choice, "finish_reason", None) == "length"
             if truncated:
                 self.admission.count_truncation(batch=batch)
+            if batch:
+                self.admission.record_batch_reply_diagnostics(
+                    batch_reply_diagnostics(messages[-1]["content"], message)
+                )
             tokens, estimated = _completion_tokens(
                 getattr(response, "usage", None), message
             )
@@ -601,6 +606,9 @@ class OpenAITranslator(BaseTranslator):
                 self.admission.count_truncation(batch=batch)
             tokens, estimate = _completion_tokens(completion.usage, text)
             if batch:
+                self.admission.record_batch_reply_diagnostics(
+                    batch_reply_diagnostics(prompt, text)
+                )
                 text = batch_reply(prompt, text)
             elif text and SINGLE_INPUT in prompt:
                 source = prompt.split(SINGLE_INPUT, 1)[1]

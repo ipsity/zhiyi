@@ -36,6 +36,59 @@ def _batch_items(prompt):
     return json.loads(prompt.split("## Here is the input:\n\n", 1)[1])
 
 
+def batch_reply_diagnostics(prompt, reply):
+    """Classify structural batch-response problems without changing recovery."""
+    items = _batch_items(prompt)
+    value = reply.strip() if isinstance(reply, str) else ""
+    if value.startswith("```"):
+        value = value.split("\n", 1)[-1].removesuffix("```").strip()
+    diagnostics = {
+        "batch_json_parse_errors": 0,
+        "batch_partial_json_recoveries": 0,
+        "batch_missing_items": 0,
+        "batch_duplicate_items": 0,
+        "batch_empty_outputs": 0,
+        "batch_unexpected_items": 0,
+    }
+    try:
+        rows = json.loads(value)
+    except ValueError:
+        diagnostics["batch_json_parse_errors"] = 1
+        rows = _complete_array_items(value)
+        diagnostics["batch_partial_json_recoveries"] = int(bool(rows))
+    if isinstance(rows, dict):
+        rows = (
+            [rows]
+            if "id" in rows
+            else next((v for v in rows.values() if isinstance(v, list)), [])
+        )
+    rows = rows if isinstance(rows, list) else []
+    expected = {item["id"] for item in items}
+    counts = Counter(
+        row["id"]
+        for row in rows
+        if isinstance(row, dict) and type(row.get("id")) is int
+    )
+    diagnostics["batch_duplicate_items"] = sum(
+        count - 1 for count in counts.values() if count > 1
+    )
+    diagnostics["batch_unexpected_items"] = sum(
+        count for key, count in counts.items() if key not in expected
+    )
+    diagnostics["batch_missing_items"] = sum(
+        counts.get(key, 0) == 0 for key in expected
+    )
+    diagnostics["batch_empty_outputs"] = sum(
+        1
+        for row in rows
+        if isinstance(row, dict)
+        and type(row.get("id")) is int
+        and row["id"] in expected
+        and not (isinstance(row.get("output"), str) and row["output"].strip())
+    )
+    return diagnostics
+
+
 def batch_reply(prompt, reply):
     # BabelDOC's batch protocol expects one result per input. A null output
     # requests native single-paragraph fallback without discarding valid siblings.
