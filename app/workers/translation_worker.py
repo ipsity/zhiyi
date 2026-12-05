@@ -16,14 +16,19 @@ class ConnectionTestWorker(QThread):
     succeeded = Signal(str)
     failed = Signal(str)
 
-    def __init__(self, service: TranslationService, api: ApiSettings) -> None:
+    def __init__(
+        self, service: TranslationService, api: ApiSettings, *, reuse=False
+    ) -> None:
         super().__init__()
         self._service = service
         self._api = api
+        self._reuse = reuse
 
     def run(self) -> None:
         try:
-            model = asyncio.run(self._service.test_connection(self._api))
+            model = asyncio.run(
+                self._service.test_connection(self._api, reuse=self._reuse)
+            )
         except Exception as error:
             self.failed.emit(str(error))
         else:

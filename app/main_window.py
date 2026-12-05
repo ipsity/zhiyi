@@ -254,6 +254,8 @@ class MainWindow(QMainWindow):
         self._sync_api_state()
         if notify:
             self.settings_page.set_status("设置已保存", "success")
+            if self._worker is None:
+                self._start_connection_test(api, reuse=True)
         return True
 
     @Slot()
@@ -266,7 +268,10 @@ class MainWindow(QMainWindow):
         except ValueError as error:
             self.settings_page.set_status(str(error), "error")
             return
-        worker = ConnectionTestWorker(self._service, api)
+        self._start_connection_test(api)
+
+    def _start_connection_test(self, api, *, reuse=False) -> None:
+        worker = ConnectionTestWorker(self._service, api, reuse=reuse)
         worker.succeeded.connect(self._connection_ok)
         worker.failed.connect(self._connection_failed)
         self._start_worker(worker)
@@ -389,8 +394,10 @@ class MainWindow(QMainWindow):
         if kind == "request_activity":
             if self._paragraph_progress:
                 idle = event.get("seconds_since_response")
-                cooldown = event.get("cooldown_seconds", 0)
-                activity = f" · {idle} 秒未回包" if idle is not None and idle >= 10 else ""
+                cooldown = max(event.get("cooldown_seconds", 0), round(event.get("quota_wait_seconds", 0)))
+                activity = (
+                    f" · {idle} 秒未回包" if idle is not None and idle >= 10 else ""
+                )
                 if cooldown and event["waiting"]:
                     activity = f" · 暂停发新请求 {cooldown} 秒"
                 self.translate_page.set_status(

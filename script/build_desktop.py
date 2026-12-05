@@ -97,7 +97,7 @@ def main() -> None:
         or sys.version_info[:3] != (3, 12, 16)
     ):
         parser.error("Use Windows x64 and CPython 3.12.16.")
-    if getattr(_rust_il, "ZHIYI_PAGE_BATCHING", 0) != 5:
+    if getattr(_rust_il, "ZHIYI_PAGE_BATCHING", 0) != 7:
         parser.error(
             "Install the patched wheel built by script/build_babeldoc_wheel.py before packaging."
         )

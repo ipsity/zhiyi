@@ -16,13 +16,16 @@ from openai import APIConnectionError
 from openai import APIStatusError
 from openai import APITimeoutError
 from openai import AsyncOpenAI
+from openai import BadRequestError
 from pdf2zh_next.config.model import SettingsModel
 from pdf2zh_next.config.model import TranslationSettings
 from pdf2zh_next.config.translate_engine_model import OpenAICompatibleSettings
 from pdf2zh_next.const import DEFAULT_CONFIG_DIR
 from pdf2zh_next.high_level import do_translate_async_stream
 from pdf2zh_next.translator.document_checkpoint import DocumentCheckpoint
+from pdf2zh_next.translator.model_budget import ModelBudget
 from pdf2zh_next.translator.rate_limiter.adaptive import MAX_ADAPTIVE_REQUESTS
+from pdf2zh_next.translator.translator_impl.openai import rejected_option
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +61,7 @@ class TranslationService:
         ):
             raise ValueError("Concurrency must be between 1 and 32")
         self._fixed_concurrency = fixed_concurrency
+        self._connection = None
 
     def validate_api_settings(self, api: ApiSettings) -> OpenAICompatibleSettings:
         if not api.base_url.strip() or not api.api_key.strip() or not api.model.strip():
@@ -73,8 +77,12 @@ class TranslationService:
         settings.validate_settings()
         return settings
 
-    async def test_connection(self, api: ApiSettings) -> str:
+    async def test_connection(self, api: ApiSettings, *, reuse=False) -> str:
+        if reuse and self._connection is not None and self._connection[0] == api:
+            return self._connection[1]
         settings = self.validate_api_settings(api)
+        model_budget = ModelBudget.for_endpoint(api.base_url, api.model)
+        output_option = None
         try:
             async with AsyncOpenAI(
                 api_key=settings.openai_compatible_api_key,
@@ -82,15 +90,29 @@ class TranslationService:
                 timeout=15,
                 max_retries=0,
             ) as client:
-                response = await client.chat.completions.create(
-                    model=settings.openai_compatible_model,
-                    messages=[{"role": "user", "content": "Reply with exactly: OK"}],
-                    max_completion_tokens=32,
-                )
+                for output_option in ("max_completion_tokens", "max_tokens", None):
+                    options = {output_option: 128} if output_option else {}
+                    try:
+                        response = await client.chat.completions.create(
+                            model=settings.openai_compatible_model,
+                            messages=[
+                                {
+                                    "role": "user",
+                                    "content": 'Return only this JSON object: {"status":"ok"}',
+                                }
+                            ],
+                            **options,
+                        )
+                        break
+                    except BadRequestError as error:
+                        if output_option is None or not rejected_option(
+                            error, output_option
+                        ):
+                            raise
         except APITimeoutError as error:
-            raise RuntimeError("连接超时，请检查网络和服务状态。") from error
+            raise RuntimeError("连接超时，请检查网络和服务状态。") from None
         except APIConnectionError as error:
-            raise RuntimeError("无法连接服务，请检查网络和 Base URL。") from error
+            raise RuntimeError("无法连接服务，请检查网络和 Base URL。") from None
         except APIStatusError as error:
             message = {
                 401: "API Key 无效，请检查密钥。",
@@ -101,10 +123,23 @@ class TranslationService:
                 error.status_code,
                 f"服务返回 HTTP {error.status_code}，请检查 API 配置。",
             )
-            raise RuntimeError(message) from error
+            raise RuntimeError(message) from None
         if not response.choices or response.choices[0].message.content is None:
             raise RuntimeError("服务已响应，但没有返回文本。请检查模型配置。")
-        return response.model or api.model
+        try:
+            json_ok = isinstance(json.loads(response.choices[0].message.content), dict)
+        except ValueError:
+            json_ok = False
+        logger.info(
+            "Connection capability JSON=%s Usage=%s output_parameter=%s budget=%s",
+            json_ok,
+            response.usage is not None,
+            output_option,
+            model_budget,
+        )
+        model_name = response.model or api.model
+        self._connection = (api, model_name, output_option)
+        return model_name
 
     async def translate(
         self,
@@ -128,6 +163,8 @@ class TranslationService:
             ),
         )
         settings._fixed_translation_concurrency = self._fixed_concurrency
+        if self._connection is not None and self._connection[0] == api:
+            settings._checked_output_option = (self._connection[2],)
         settings.validate_settings()
 
         for pdf_file in files:

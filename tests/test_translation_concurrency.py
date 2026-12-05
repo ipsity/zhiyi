@@ -255,7 +255,7 @@ def test_native_dispatchers_share_one_executor(monkeypatch):
     monkeypatch.setattr(httpx.Client, "send", send)
     try:
         assert _shared_document_run_context(config) is context
-        assert a.pool is b.pool
+        assert a.pool.dispatch is b.pool.dispatch
         with pytest.raises(RuntimeError, match="shutdown"):
             unused.submit(lambda: None)
         with TranslationHTTPClient(gate) as client:
@@ -267,13 +267,15 @@ def test_native_dispatchers_share_one_executor(monkeypatch):
                 )
             try:
                 assert active.wait(5)
-                assert counts == {"a": 4, "b": 4}
+                assert counts["a"] > 0 and counts["b"] > 0
+                assert sum(counts.values()) == 8
             finally:
                 release.set()
             b.close()
             assert len(finished) == 16
             assert all(f.result().status_code == 200 for f in finished)
         assert gate.snapshot()["peak_in_flight"] == 8
+        assert gate.snapshot()["peak_workers_running"] <= 8
     finally:
         release.set()
         b.close()

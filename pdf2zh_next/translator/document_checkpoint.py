@@ -32,10 +32,14 @@ def _complete_array_items(value: str) -> list:
         position += 1
 
 
+def _batch_items(prompt):
+    return json.loads(prompt.split("## Here is the input:\n\n", 1)[1])
+
+
 def batch_reply(prompt, reply):
     # BabelDOC's batch protocol expects one result per input. A null output
     # requests native single-paragraph fallback without discarding valid siblings.
-    items = json.loads(prompt.split("## Here is the input:\n\n", 1)[1])
+    items = _batch_items(prompt)
     value = reply.strip() if isinstance(reply, str) else ""
     if value.startswith("```"):
         value = value.split("\n", 1)[-1].removesuffix("```").strip()
@@ -114,6 +118,35 @@ class DocumentCheckpoint:
             )
         return preferred
 
+    def batch_policy(self, preferred: dict) -> dict:
+        """Pin both the budget and the planner that generated cached prompts."""
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            saved = db.execute(
+                "SELECT value FROM metadata WHERE key='batch_policy'"
+            ).fetchone()
+            if saved:
+                policy = json.loads(saved[0])
+                if policy["limits"] is not None:
+                    policy["limits"] = tuple(policy["limits"])
+                return policy
+            previous = db.execute(
+                "SELECT value FROM metadata WHERE key='batch_token_limits'"
+            ).fetchone()
+            if previous:
+                limits = json.loads(previous[0])
+                preferred = {
+                    "version": 1 if limits else 0,
+                    "limits": tuple(limits) if limits else None,
+                }
+            elif db.execute("SELECT 1 FROM replies LIMIT 1").fetchone():
+                preferred = {"version": 0, "limits": None}
+            db.execute(
+                "INSERT INTO metadata VALUES ('batch_policy', ?)",
+                (json.dumps(preferred),),
+            )
+        return preferred
+
     @staticmethod
     def key(prompt):
         return sha256(prompt.encode()).hexdigest()
@@ -130,11 +163,14 @@ class DocumentCheckpoint:
         if batch:
             reply = batch_reply(prompt, reply)
             rows = json.loads(reply)
-            report_fraction(
-                sum(row["output"] is not None for row in rows) / len(rows)
-                if rows
-                else 0
+            weights = {
+                row["id"]: max(1, len(row.get("input", "")))
+                for row in _batch_items(prompt)
+            }
+            accepted = sum(
+                weights[row["id"]] for row in rows if row["output"] is not None
             )
+            report_fraction(accepted / sum(weights.values()) if weights else 0)
         elif not isinstance(reply, str) or not reply.strip():
             with closing(self.connect()) as db:
                 db.execute("INSERT OR REPLACE INTO replies VALUES (?,NULL)", (key,))

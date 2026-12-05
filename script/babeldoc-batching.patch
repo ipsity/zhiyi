@@ -1,11 +1,49 @@
 diff --git a/rust/pipeline_stages/src/translation/llm_only.rs b/rust/pipeline_stages/src/translation/llm_only.rs
-index d004de2..24307e4 100644
+index d004de2..c44f943 100644
 --- a/rust/pipeline_stages/src/translation/llm_only.rs
 +++ b/rust/pipeline_stages/src/translation/llm_only.rs
-@@ -330,6 +330,117 @@ pub fn plan_batches(pages: &[Vec<ParagraphFacts>], min_text_length: usize) -> Ve
+@@ -99,6 +99,8 @@ pub struct ParagraphFacts {
+     pub placeholder_only: bool,
+     pub invisible_metadata: bool,
+     pub box_y2: Option<f64>,
++    pub x_range: Option<(f64, f64)>,
++    pub body_role: bool,
+     pub title: bool,
+ }
+
+@@ -135,7 +137,7 @@ pub fn paragraph_facts_from_ir(
+     paragraph: &StylesAndFormulasParagraph,
+     formulas: &FormulaPool,
+ ) -> ParagraphFacts {
+-    let (debug_id, layout_label, title) = match paragraph.origin() {
++    let (debug_id, layout_label, title, body_role) = match paragraph.origin() {
+         ParagraphOrigin::DocumentText {
+             debug_id,
+             layout_role,
+@@ -145,8 +147,9 @@ pub fn paragraph_facts_from_ir(
+             Some(debug_id.0.clone()),
+             Some(raw_layout_label.clone()),
+             matches!(layout_role, ParagraphLayoutRole::Title),
++            is_body_role(layout_role),
+         ),
+-        ParagraphOrigin::ContentFilterHint { .. } => (None, None, false),
++        ParagraphOrigin::ContentFilterHint { .. } => (None, None, false, false),
+     };
+     ParagraphFacts {
+         debug_id,
+@@ -158,6 +161,8 @@ pub fn paragraph_facts_from_ir(
+         invisible_metadata: *paragraph.ocr_state()
+             == babeldoc_ir::ParagraphOcrState::InvisibleMetadataSkip,
+         box_y2: paragraph.bounding_box().map(|b| b.y2),
++        x_range: paragraph.bounding_box().map(|b| (b.x, b.x2)),
++        body_role,
+         title,
+     }
+ }
+@@ -330,6 +335,280 @@ pub fn plan_batches(pages: &[Vec<ParagraphFacts>], min_text_length: usize) -> Ve
      batches
  }
- 
+
 +/// Pack nearby planned paragraphs into requests. Layout groups and their
 +/// placeholders are prepared by the bridge before this step.
 +pub fn pack_batches(
@@ -15,35 +53,118 @@ index d004de2..24307e4 100644
 +    hard_tokens: usize,
 +    mut fits_prompt: impl FnMut(&BatchPlan) -> bool,
 +) -> Vec<BatchPlan> {
++    pack_batches_with(
++        plans,
++        pages,
++        target_tokens,
++        hard_tokens,
++        1,
++        count_tokens,
++        |candidate| {
++            if fits_prompt(candidate) {
++                Ok(())
++            } else {
++                Err("context_or_input")
++            }
++        },
++    )
++    .0
++}
++
++pub fn pack_batches_with(
++    plans: Vec<BatchPlan>,
++    pages: &[Vec<ParagraphFacts>],
++    target_tokens: usize,
++    hard_tokens: usize,
++    planner_version: usize,
++    count: impl Fn(&str) -> usize,
++    mut fits_prompt: impl FnMut(&BatchPlan) -> Result<(), &'static str>,
++) -> (
++    Vec<BatchPlan>,
++    std::collections::BTreeMap<&'static str, usize>,
++) {
 +    let mut paragraphs: Vec<_> = plans.into_iter().flat_map(|plan| plan.paragraphs).collect();
 +    paragraphs.sort_by_key(|id| (id.page, id.index));
 +    let mut packed: Vec<BatchPlan> = Vec::new();
++    let mut splits = std::collections::BTreeMap::new();
++    let structured = planner_version >= 2;
++    let mut body_batch: Option<usize> = None;
++    let mut page_artifact_batch: Option<usize> = None;
 +    for id in paragraphs {
 +        let item = &pages[id.page][id.index];
-+        let tokens = count_tokens(item.unicode.as_deref().unwrap_or_default());
-+        if let Some(previous) = packed.last_mut()
-+            && previous.token_count < target_tokens
-+            && previous.token_count + tokens <= hard_tokens
-+        {
++        let tokens = count(item.unicode.as_deref().unwrap_or_default());
++        // The layout model labels some page-edge text as `abandon`. It still
++        // gets translated, with its own IDs and the same chapter boundary.
++        let page_artifact = planner_version >= 3 && item.layout_label.as_deref() == Some("abandon");
++        let previous_batch = if page_artifact {
++            &mut page_artifact_batch
++        } else {
++            &mut body_batch
++        };
++        if let Some(index) = *previous_batch {
++            let previous = &mut packed[index];
 +            let last = previous.paragraphs.last().unwrap();
-+            // Layout roles remain per item in the request and in the output
-+            // tracker. They are distinct from a section or page gap.
-+            let continuous = id.page - last.page <= 1
-+                && (last.page..=id.page).all(|page| {
-+                    let start = if page == last.page { last.index + 1 } else { 0 };
-+                    let end = if page == id.page { id.index + 1 } else { pages[page].len() };
-+                    pages[page][start..end].iter().all(|paragraph| !paragraph.title)
-+                });
-+            if continuous {
++            let prior = &pages[last.page][last.index];
++            let same_secondary_role = last.page == id.page
++                && prior.layout_label == item.layout_label
++                && matches!(
++                    item.layout_label.as_deref(),
++                    Some(
++                        "figure_caption"
++                            | "table_caption"
++                            | "figure caption"
++                            | "table caption"
++                            | "caption"
++                            | "footnote"
++                            | "reference"
++                    )
++                );
++            let crosses_heading = (last.page..=id.page).any(|page| {
++                let start = if page == last.page { last.index + 1 } else { 0 };
++                let end = if page == id.page {
++                    id.index + 1
++                } else {
++                    pages[page].len()
++                };
++                pages[page][start..end]
++                    .iter()
++                    .any(|paragraph| paragraph.title)
++            });
++            let reason = if previous.token_count >= target_tokens {
++                "target_tokens"
++            } else if previous.token_count + tokens > hard_tokens {
++                "hard_tokens"
++            } else if id.page - last.page > 1 {
++                "page_gap"
++            } else if crosses_heading {
++                "heading"
++            } else if structured
++                && !page_artifact
++                && !((prior.body_role || prior.title) && item.body_role || same_secondary_role)
++            {
++                "layout_role"
++            } else if structured
++                && last.page == id.page
++                && !prior.title
++                && matches!((prior.x_range, item.x_range), (Some((a, b)), Some((c, d)))
++                    if b.min(d) - a.max(c) < (b - a).min(d - c) * 0.25)
++            {
++                "column"
++            } else {
 +                let mut candidate = previous.clone();
 +                candidate.paragraphs.push(id);
 +                candidate.token_count += tokens;
-+                if fits_prompt(&candidate) {
-+                    *previous = candidate;
-+                    continue;
++                match fits_prompt(&candidate) {
++                    Ok(()) => {
++                        *previous = candidate;
++                        continue;
++                    }
++                    Err(reason) => reason,
 +                }
-+            }
++            };
++            *splits.entry(reason).or_insert(0) += 1;
 +        }
++        *previous_batch = Some(packed.len());
 +        packed.push(BatchPlan {
 +            kind: GroupKind::Page,
 +            id: packed.len() + 1,
@@ -51,7 +172,7 @@ index d004de2..24307e4 100644
 +            token_count: tokens,
 +        });
 +    }
-+    packed
++    (packed, splits)
 +}
 +
 +#[cfg(test)]
@@ -90,61 +211,312 @@ index d004de2..24307e4 100644
 +        ];
 +        let merged = pack_batches(plans.clone(), &pages, 420, 500, |_| true);
 +        assert_eq!(merged.len(), 2);
-+        assert_eq!(merged[0].paragraphs, [plans[0].paragraphs[0], plans[1].paragraphs[0]]);
-+        assert_eq!(merged[1].paragraphs, [plans[2].paragraphs[0], plans[3].paragraphs[0], plans[4].paragraphs[0], plans[5].paragraphs[0]]);
++        assert_eq!(
++            merged[0].paragraphs,
++            [plans[0].paragraphs[0], plans[1].paragraphs[0]]
++        );
++        assert_eq!(
++            merged[1].paragraphs,
++            [
++                plans[2].paragraphs[0],
++                plans[3].paragraphs[0],
++                plans[4].paragraphs[0],
++                plans[5].paragraphs[0]
++            ]
++        );
 +    }
 +
 +    #[test]
 +    fn decline_merge_when_any_budget_is_exhausted() {
 +        let pages = vec![vec![body(); 2]];
 +        let plans = vec![batch(0, 0, GroupKind::Page), batch(0, 1, GroupKind::Page)];
-+        assert_eq!(pack_batches(plans.clone(), &pages, 100, 420, |_| true).len(), 2);
-+        assert_eq!(pack_batches(plans.clone(), &pages, 420, 200, |_| true).len(), 2);
++        assert_eq!(
++            pack_batches(plans.clone(), &pages, 100, 420, |_| true).len(),
++            2
++        );
++        assert_eq!(
++            pack_batches(plans.clone(), &pages, 420, 200, |_| true).len(),
++            2
++        );
 +        assert_eq!(pack_batches(plans, &pages, 420, 500, |_| false).len(), 2);
 +    }
 +
 +    #[test]
 +    fn short_items_are_not_split_at_a_fixed_paragraph_count() {
 +        let count = 20;
-+        let pages = vec![vec![ParagraphFacts {
-+            unicode: Some("short".into()),
-+            ..body()
-+        }; count]];
-+        let plans = (0..count).map(|index| batch(0, index, GroupKind::Page)).collect();
++        let pages = vec![vec![
++            ParagraphFacts {
++                unicode: Some("short".into()),
++                ..body()
++            };
++            count
++        ]];
++        let plans = (0..count)
++            .map(|index| batch(0, index, GroupKind::Page))
++            .collect();
 +        let packed = pack_batches(plans, &pages, 800, 1200, |_| true);
 +        assert_eq!(packed.len(), 1);
 +        assert_eq!(packed[0].paragraphs.len(), count);
++    }
++
++    #[test]
++    fn structured_batches_allow_heading_body_and_split_columns_and_captions() {
++        let mut page = vec![body(); 6];
++        for paragraph in &mut page {
++            paragraph.body_role = true;
++            paragraph.x_range = Some((0.0, 100.0));
++        }
++        page[1].title = true;
++        page[1].body_role = false;
++        page[3].x_range = Some((120.0, 220.0));
++        page[4].body_role = false;
++        let plans = (0..6)
++            .map(|index| batch(0, index, GroupKind::Page))
++            .collect();
++        let (packed, reasons) =
++            pack_batches_with(plans, &[page], 800, 1200, 2, count_tokens, |_| Ok(()));
++        let sizes = packed
++            .iter()
++            .map(|plan| plan.paragraphs.len())
++            .collect::<Vec<_>>();
++        assert_eq!(sizes, [1, 2, 1, 1, 1]);
++        assert_eq!(reasons.get("heading"), Some(&1));
++        assert_eq!(reasons.get("column"), Some(&1));
++        assert_eq!(reasons.get("layout_role"), Some(&2));
++    }
++
++    #[test]
++    fn page_artifacts_keep_independent_ids_without_interrupting_body_flow() {
++        let mut page = vec![body(); 5];
++        for (index, paragraph) in page.iter_mut().enumerate() {
++            paragraph.body_role = index % 2 == 0;
++            if !paragraph.body_role {
++                paragraph.layout_label = Some("abandon".into());
++            }
++        }
++        let plans = (0..5)
++            .map(|index| batch(0, index, GroupKind::Page))
++            .collect();
++        let (packed, _) = pack_batches_with(plans, &[page], 800, 1200, 3, count_tokens, |_| Ok(()));
++        assert_eq!(packed.len(), 2);
++        assert_eq!(
++            packed[0]
++                .paragraphs
++                .iter()
++                .map(|p| p.index)
++                .collect::<Vec<_>>(),
++            [0, 2, 4]
++        );
++        assert_eq!(
++            packed[1]
++                .paragraphs
++                .iter()
++                .map(|p| p.index)
++                .collect::<Vec<_>>(),
++            [1, 3]
++        );
 +    }
 +}
 +
  pub fn batch_json(
      values: &[(String, Option<String>, Option<String>)],
      formula_hints: bool,
+@@ -854,4 +1133,3 @@ fn collapse_punctuation(value: &str) -> String {
+     }
+     out
+ }
+-
+diff --git a/rust/pipeline_stages/src/translation/token_count.rs b/rust/pipeline_stages/src/translation/token_count.rs
+index dd28e4d..2615706 100644
+--- a/rust/pipeline_stages/src/translation/token_count.rs
++++ b/rust/pipeline_stages/src/translation/token_count.rs
+@@ -3,6 +3,7 @@ use std::sync::OnceLock;
+ use tiktoken_rs::CoreBPE;
+
+ static O200K: OnceLock<Result<CoreBPE, String>> = OnceLock::new();
++static CL100K: OnceLock<Result<CoreBPE, String>> = OnceLock::new();
+
+ fn encoding() -> Result<&'static CoreBPE, &'static str> {
+     match O200K.get_or_init(|| tiktoken_rs::o200k_base().map_err(|e| e.to_string())) {
+@@ -16,3 +17,23 @@ pub fn count_tokens(text: &str) -> usize {
+     encoding().map_or(0, |encoding| encoding.encode_ordinary(text).len())
+ }
+
++pub fn count_budget_tokens(text: &str, tokenizer: &str) -> usize {
++    if tokenizer == "o200k_base" {
++        return count_tokens(text);
++    }
++    let cl100k = CL100K
++        .get_or_init(|| tiktoken_rs::cl100k_base().map_err(|e| e.to_string()))
++        .as_ref()
++        .map_or(0, |encoding| encoding.encode_ordinary(text).len());
++    if tokenizer == "cl100k_base" && cl100k > 0 {
++        return cl100k;
++    }
++    // For compatible endpoints with no identified tokenizer, take the larger
++    // of the two known encodings and allow a small estimation margin.
++    let known = cl100k.max(count_tokens(text));
++    if known == 0 {
++        text.len()
++    } else {
++        known + known.div_ceil(10)
++    }
++}
 diff --git a/rust/py_bridge/src/lib.rs b/rust/py_bridge/src/lib.rs
-index 8980450..e186305 100644
+index 8980450..09d68ac 100644
 --- a/rust/py_bridge/src/lib.rs
 +++ b/rust/py_bridge/src/lib.rs
 @@ -22,6 +22,7 @@ pub mod writer;
- 
+
  #[pymodule]
  fn _rust_il(module: &Bound<'_, PyModule>) -> PyResult<()> {
-+    module.add("ZHIYI_PAGE_BATCHING", 5)?;
++    module.add("ZHIYI_PAGE_BATCHING", 7)?;
      module.add(
          "ParserResourceLimitError",
          module
+diff --git a/rust/py_bridge/src/priority_gate.rs b/rust/py_bridge/src/priority_gate.rs
+index bda01ee..89f0c50 100644
+--- a/rust/py_bridge/src/priority_gate.rs
++++ b/rust/py_bridge/src/priority_gate.rs
+@@ -77,6 +77,7 @@ impl PriorityGate {
+             };
+             if admitted {
+                 ticket.admitted = true;
++                self.inner.changed.notify_waiters();
+                 return GateLease { _ticket: ticket };
+             }
+             notified.await;
+@@ -116,4 +117,3 @@ impl Drop for GateTicket {
+         self.inner.changed.notify_waiters();
+     }
+ }
+-
 diff --git a/rust/py_bridge/src/translation/llm_only.rs b/rust/py_bridge/src/translation/llm_only.rs
-index 822cc61..69323d9 100644
+index 822cc61..d45db7a 100644
 --- a/rust/py_bridge/src/translation/llm_only.rs
 +++ b/rust/py_bridge/src/translation/llm_only.rs
-@@ -47,7 +47,6 @@ struct Work {
+@@ -1,10 +1,11 @@
+ //! Native LLM-only batch planner and translator bridge over `StylesAndFormulasIrDocument`.
++use super::ordinary::{self as ordinary, RegexService};
+ use crate::{
+     callbacks::{self, CancelFlag, ProgressError, PythonService, Recorder},
+     font_mapper::FontMapperHandle,
++    priority_gate::PriorityGate,
+     translation_service::TranslatorPoolPair,
+ };
+-use super::ordinary::{self as ordinary, RegexService};
+ use babeldoc_ir::{
+     IneligibleReason, ParagraphTranslationOutcome, PassthroughReason, SkipTranslationReason,
+     StylesAndFormulasIrDocument, StylesAndFormulasParagraph, TranslationFailureKind,
+@@ -20,7 +21,7 @@ use babeldoc_pipeline_stages::{
+             build_skipped_translation_outcome, build_translated_outcome,
+             classify_passthrough_reason,
+         },
+-        token_count::count_tokens,
++        token_count::{count_budget_tokens, count_tokens},
+     },
+ };
+ use pyo3::{
+@@ -47,8 +48,8 @@ struct Work {
      inputs: Vec<String>,
      prepare_error: Option<String>,
      admitted: Arc<AtomicBool>,
 -    tracker_group: usize,
      skipped_count: usize,
++    output_budget: Option<(usize, usize)>,
  }
- 
-@@ -398,10 +397,31 @@ pub fn process(
+
+ #[derive(Clone)]
+@@ -202,6 +203,7 @@ fn request_args(
+     text: &str,
+     count: usize,
+     json_mode: bool,
++    output_budget: Option<(usize, usize)>,
+ ) -> PyResult<(Py<PyTuple>, Py<PyDict>)> {
+     let args = PyTuple::new(py, [text])?.unbind();
+     let params = PyDict::new(py);
+@@ -209,6 +211,9 @@ fn request_args(
+     if json_mode {
+         params.set_item("request_json_mode", true)?;
+     }
++    if let Some(budget) = output_budget {
++        params.set_item("output_token_budget", budget)?;
++    }
+     let kwargs = PyDict::new(py);
+     kwargs.set_item("rate_limit_params", params)?;
+     Ok((args, kwargs.unbind()))
+@@ -221,6 +226,7 @@ fn pages_and_jobs(
+     patterns: &ordinary_stage::PlaceholderPatterns,
+     allow_rich: bool,
+     min_text_length: usize,
++    semantic_titles: bool,
+     mapper: &FontMapperHandle,
+ ) -> PyResult<(
+     Vec<Vec<stage::ParagraphFacts>>,
+@@ -239,6 +245,7 @@ fn pages_and_jobs(
+         allow_rich,
+         min_text_length,
+         true,
++        semantic_titles,
+         mapper,
+     )?;
+     let mut pages = page_lengths
+@@ -246,6 +253,7 @@ fn pages_and_jobs(
+         .map(|length| vec![None; *length])
+         .collect::<Vec<Vec<Option<stage::ParagraphFacts>>>>();
+     for job in &jobs {
++        let paragraph = &document.pages()[job.page].paragraphs()[job.paragraph];
+         pages[job.page][job.paragraph] = Some(stage::ParagraphFacts {
+             debug_id: job.debug_id.clone(),
+             unicode: job.unicode_present.then(|| job.text.clone()),
+@@ -255,6 +263,8 @@ fn pages_and_jobs(
+             placeholder_only: job.placeholder_only,
+             invisible_metadata: job.invisible_metadata,
+             box_y2: job.box_y2,
++            x_range: paragraph.bounding_box().map(|bounds| (bounds.x, bounds.x2)),
++            body_role: matches!(paragraph.origin(), babeldoc_ir::ParagraphOrigin::DocumentText { layout_role, .. } if stage::is_body_role(layout_role)),
+             title: job.title_paragraph,
+         });
+     }
+@@ -301,6 +311,29 @@ pub fn process(
+     monitor: Py<PyAny>,
+ ) -> PyResult<(TranslationIrDocument, (usize, usize, usize))> {
+     let _native_mapper = &mapper.mapper;
++    let policy = config.getattr("_zhiyi_batch_policy").ok();
++    let planner_version = policy
++        .as_ref()
++        .and_then(|policy| policy.get_item("version").ok())
++        .and_then(|version| version.extract::<usize>().ok())
++        .unwrap_or(1);
++    let structured = planner_version >= 2;
++    let tokenizer = policy
++        .as_ref()
++        .and_then(|policy| policy.get_item("tokenizer").ok())
++        .and_then(|value| value.extract::<String>().ok())
++        .unwrap_or_else(|| "o200k_base".into());
++    let max_output = policy
++        .as_ref()
++        .and_then(|policy| policy.get_item("output_tokens").ok())
++        .and_then(|value| value.extract::<usize>().ok());
++    let count = |text: &str| {
++        if structured {
++            count_budget_tokens(text, &tokenizer)
++        } else {
++            count_tokens(text)
++        }
++    };
+     let root = crate::shared_context::root_from_handle(shared_context)?;
+     let initial_first = root.first_paragraph().map(|title| {
+         (
+@@ -343,6 +376,7 @@ pub fn process(
+         &patterns,
+         !disable_rich,
+         min_length,
++        structured,
+         mapper,
+     )?;
+     let first_title = jobs.iter().find(|job| job.title_paragraph).map(|job| {
+@@ -398,10 +432,31 @@ pub fn process(
      for job in jobs {
          by_id.insert((job.page, job.paragraph), job);
      }
@@ -178,7 +550,7 @@ index 822cc61..69323d9 100644
          let work_jobs = batch
              .paragraphs
              .iter()
-@@ -460,19 +480,7 @@ pub fn process(
+@@ -460,19 +515,7 @@ pub fn process(
          );
          let title_context = title_value.cloned();
          let local_title_context = local_title_value.cloned();
@@ -199,7 +571,7 @@ index 822cc61..69323d9 100644
              batch,
              jobs: work_jobs,
              prompt,
-@@ -480,53 +488,98 @@ pub fn process(
+@@ -480,53 +523,165 @@ pub fn process(
              local_title_context,
              inputs,
              prepare_error,
@@ -208,8 +580,113 @@ index 822cc61..69323d9 100644
 +            admitted: Arc::new(AtomicBool::new(false)),
              skipped_count,
 -        });
--    }
--    let mut schedule = Vec::new();
++            output_budget: None,
++        }
++    };
++    let limits = config
++        .getattr("_zhiyi_batch_limits")
++        .ok()
++        .and_then(|v| v.extract::<(usize, usize, usize)>().ok());
++    let fits_request_budget = |work: &Work, hard_tokens: usize, context_tokens: usize| {
++        let input = work.inputs.iter().map(|text| count(text)).sum::<usize>();
++        let output_reserve = (2 * input + 32 * work.inputs.len()).max(256);
++        if input > hard_tokens {
++            return Err("hard_prompt_input");
++        }
++        if max_output.is_some_and(|cap| output_reserve > cap) {
++            return Err("model_output_limit");
++        }
++        let available = context_tokens.saturating_sub(count(&work.prompt) + 64);
++        if available < output_reserve {
++            return Err("context_budget");
++        }
++        // Use available headroom above the minimum reserve to reduce avoidable truncation.
++        Ok(max_output.map(|cap| {
++            let ceiling = cap.min(available);
++            (ceiling.min(output_reserve + output_reserve / 2), ceiling)
++        }))
++    };
++    let (plans, split_reasons) = if let Some((target_tokens, hard_tokens, context_tokens)) = limits
++    {
++        stage::pack_batches_with(
++            plans,
++            &facts,
++            target_tokens,
++            hard_tokens,
++            planner_version,
++            count,
++            |batch| {
++                let candidate = build_work(batch.clone());
++                let same_section = candidate.jobs.first().is_some_and(|first| {
++                    candidate.jobs.iter().all(|job| {
++                        job.local_title.as_ref().map(|(id, _)| id)
++                            == first.local_title.as_ref().map(|(id, _)| id)
++                            && job.vertical == first.vertical
++                    })
++                });
++                if !same_section {
++                    return Err("section_or_writing_direction");
++                }
++                if candidate.prepare_error.is_some()
++                    || candidate.inputs.len() != candidate.jobs.len()
++                {
++                    return Err("unavailable_input");
++                }
++                fits_request_budget(&candidate, hard_tokens, context_tokens).map(|_| ())
++            },
++        )
++    } else {
++        (plans, Default::default())
++    };
++    let works: Vec<_> = plans
++        .into_iter()
++        .map(|batch| {
++            let mut work = build_work(batch);
++            if let Some((_, hard_tokens, context_tokens)) = limits
++                && work.prepare_error.is_none()
++                && !work.inputs.is_empty()
++            {
++                match fits_request_budget(&work, hard_tokens, context_tokens) {
++                    Ok(budget) => work.output_budget = budget,
++                    Err(reason) => {
++                        work.prepare_error = Some(format!("Batch exceeds its budget: {reason}"))
++                    }
++                }
++            }
++            work
++        })
++        .collect();
++    if policy.is_some() {
++        let usable: Vec<_> = works
++            .iter()
++            .filter(|work| work.prepare_error.is_none() && !work.inputs.is_empty())
++            .collect();
++        let stats = PyDict::new(py);
++        let body_tokens: usize = usable.iter().map(|work| work.batch.token_count).sum();
++        stats.set_item("planned_batches", usable.len())?;
++        stats.set_item(
++            "planned_paragraphs",
++            usable.iter().map(|work| work.inputs.len()).sum::<usize>(),
++        )?;
++        stats.set_item(
++            "average_planned_input_tokens",
++            if usable.is_empty() {
++                0.0
++            } else {
++                body_tokens as f64 / usable.len() as f64
++            },
++        )?;
++        stats.set_item(
++            "planning_fallbacks",
++            works
++                .iter()
++                .filter(|work| work.prepare_error.is_some())
++                .count(),
++        )?;
++        stats.set_item("split_reasons", split_reasons)?;
++        config.setattr("_zhiyi_batch_stats", stats)?;
+     }
+     let mut schedule = Vec::new();
 -    schedule.push(ScheduledWork::Checkpoint); // process_cross_page_paragraph entry
 -    schedule.extend(
 -        works
@@ -220,9 +697,10 @@ index 822cc61..69323d9 100644
 -    );
 -    for page in 0..page_lengths.len() {
 -        schedule.push(ScheduledWork::Checkpoint); // process_cross_column_paragraph entry
--        schedule.extend(
--            works
--                .iter()
++    if limits.is_some() {
+         schedule.extend(
+             works
+                 .iter()
 -                .filter(|work| {
 -                    work.batch.kind == stage::GroupKind::CrossColumn
 -                        && work
@@ -230,59 +708,14 @@ index 822cc61..69323d9 100644
 -                            .paragraphs
 -                            .first()
 -                            .is_some_and(|id| id.page == page)
-+        }
-+    };
-+    let limits = config
-+        .getattr("_zhiyi_batch_limits")
-+        .ok()
-+        .and_then(|v| v.extract::<(usize, usize, usize)>().ok());
-+    let fits_request_budget = |work: &Work, hard_tokens, context_tokens| {
-+        let input = work.inputs.iter().map(|text| count_tokens(text)).sum::<usize>();
-+        let output_reserve = (2 * input + 32 * work.inputs.len()).max(256);
-+        input <= hard_tokens && count_tokens(&work.prompt) + 64 + output_reserve <= context_tokens
-+    };
-+    let plans = if let Some((target_tokens, hard_tokens, context_tokens)) = limits {
-+        stage::pack_batches(plans, &facts, target_tokens, hard_tokens, |batch| {
-+            let candidate = build_work(batch.clone());
-+            let same_section = candidate.jobs.first().is_some_and(|first| {
-+                candidate.jobs.iter().all(|job| {
-+                    job.local_title.as_ref().map(|(id, _)| id)
-+                        == first.local_title.as_ref().map(|(id, _)| id)
-+                        && job.vertical == first.vertical
-                 })
--                .cloned()
+-                })
+                 .cloned()
 -                .map(ScheduledWork::Batch),
--        );
++                .flat_map(|work| [ScheduledWork::Checkpoint, ScheduledWork::Batch(work)]),
+         );
 -    }
 -    for page in 0..page_lengths.len() {
 -        schedule.push(ScheduledWork::Checkpoint); // process_page entry
-+            });
-+            same_section
-+                && candidate.prepare_error.is_none()
-+                && candidate.inputs.len() == candidate.jobs.len()
-+                && fits_request_budget(&candidate, hard_tokens, context_tokens)
-+        })
-+    } else {
-+        plans
-+    };
-+    let works: Vec<_> = plans.into_iter().map(|batch| {
-+        let mut work = build_work(batch);
-+        if let Some((_, hard_tokens, context_tokens)) = limits
-+            && work.prepare_error.is_none()
-+            && !work.inputs.is_empty()
-+            && !fits_request_budget(&work, hard_tokens, context_tokens)
-+        {
-+            // Keep the paragraph intact and let the existing single-paragraph
-+            // path translate it without the batch envelope.
-+            work.prepare_error = Some("Paragraph exceeds the batch token budget".into());
-+        }
-+        work
-+    }).collect();
-+    let mut schedule = Vec::new();
-+    if limits.is_some() {
-+        schedule.extend(works.iter().cloned().flat_map(|work| {
-+            [ScheduledWork::Checkpoint, ScheduledWork::Batch(work)]
-+        }));
 +    } else {
 +        schedule.push(ScheduledWork::Checkpoint); // process_cross_page_paragraph entry
          schedule.extend(
@@ -337,7 +770,119 @@ index 822cc61..69323d9 100644
      }
      let planned = works
          .iter()
-@@ -752,7 +805,6 @@ pub fn process(
+@@ -567,16 +722,17 @@ pub fn process(
+         dispatcher: dispatcher_b,
+         recorder: recorder_b,
+     };
+-    let pool_a = Arc::new(TranslatorPoolPair::new(
++    let supply = PriorityGate::new(workers);
++    let pool_a = Arc::new(TranslatorPoolPair::with_gate(
+         a_service,
+         stage::STAGE_NAME,
+-        workers,
++        supply.clone(),
+         root.clone(),
+     ));
+-    let pool_b = Arc::new(TranslatorPoolPair::new(
++    let pool_b = Arc::new(TranslatorPoolPair::with_gate(
+         b_service,
+         stage::STAGE_NAME,
+-        workers,
++        supply,
+         root,
+     ));
+     let translator_for_regex = translator_service.clone_ref(py);
+@@ -586,8 +742,10 @@ pub fn process(
+         Arc::new(AtomicUsize::new(0)),
+     );
+     let counters_out = counters.clone();
+-    let (outputs, pool_b_errors, mut result_tracking) =
+-        callbacks::run(py, workers, move |runtime, progress_run| {
++    let (outputs, pool_b_errors, mut result_tracking) = callbacks::run(
++        py,
++        workers,
++        move |runtime, progress_run| {
+             let progress = progress_run
+                 .start(
+                     monitor,
+@@ -605,12 +763,26 @@ pub fn process(
+             let mut outputs = Vec::<Output>::new();
+             let mut pool_b_errors = HashMap::<(usize, usize), String>::new();
+             let run = runtime.block_on(async {
+-                // A jobs are all submitted and joined before B is drained; fallback
+-                // requests are submitted to their independent equal-capacity pool.
++                // Bound live work in both lanes. Python admits callbacks from the
++                // shared supply before submitting them to the physical executor.
+                 let mut a_tasks = tokio::task::JoinSet::new();
+                 let mut b_tasks = tokio::task::JoinSet::new();
+-                let mut by_batch = Vec::new();
+-                for scheduled in schedule {
++                let mut by_batch = HashMap::new();
++                let mut next_batch = 0;
++                let mut schedule = schedule.into_iter();
++                let collect_fallback = |outcome, outputs: &mut Vec<Output>, errors: &mut HashMap<_, _>| {
++                    match outcome {
++                        PoolBOutcome::Done(Some(output)) => outputs.push(output),
++                        PoolBOutcome::Done(None) => {}
++                        PoolBOutcome::PythonError { page, paragraph, message } => {
++                            errors.insert((page, paragraph), message);
++                        }
++                    }
++                };
++                loop {
++                flag.checkpoint()?;
++                while a_tasks.len() < workers {
++                    let Some(scheduled) = schedule.next() else { break };
+                     let work = match scheduled {
+                         ScheduledWork::Checkpoint => {
+                             flag.checkpoint()?;
+@@ -630,23 +802,25 @@ pub fn process(
+                         work.admitted.store(true, Ordering::Release);
+                         let prompt = work.prompt.clone();
+                         let inputs = work.inputs.clone();
+-                        let id = by_batch.len();
++                        let id = next_batch;
++                        next_batch += 1;
+                         a_tasks.spawn(async move {
+                             Ok((id, prompt, inputs, Some(Err((error, None)))))
+                         });
+-                        by_batch.push(work);
++                        by_batch.insert(id, work);
+                         continue;
+                     }
+                     let admitted = Arc::clone(&work.admitted);
+                     let req_flag = flag.clone();
+                     let (args, kwargs) = Python::attach(|py| {
+-                        request_args(py, &work.prompt, work.batch.token_count, true)
++                        request_args(py, &work.prompt, work.batch.token_count, true, work.output_budget)
+                     })?;
+                     let pool = Arc::clone(&pool_a);
+                     let prompt = work.prompt.clone();
+                     let batch = work.batch.clone();
+                     let inputs = work.inputs.clone();
+-                    let id = by_batch.len();
++                    let id = next_batch;
++                    next_batch += 1;
+                     a_tasks.spawn(async move {
+                         let response = pool
+                             .request(
+@@ -725,12 +899,12 @@ pub fn process(
+                         };
+                         Ok((id, prompt, inputs, Some(value)))
+                     });
+-                    by_batch.push(work);
++                    by_batch.insert(id, work);
+                 }
+-                while let Some(joined) = a_tasks.join_next().await {
++                    let Some(joined) = a_tasks.join_next().await else { break };
+                     let (batch_index, _prompt, inputs, response) =
+                         joined.map_err(py_error)??;
+-                    let work = &by_batch[batch_index];
++                    let work = by_batch.remove(&batch_index).expect("batch is tracked until joined");
+                     if !work.admitted.load(Ordering::Acquire) {
+                         continue;
+                     }
+@@ -752,7 +926,6 @@ pub fn process(
                          parsed.processed + if outer_error { inputs.len() } else { 0 },
                          Ordering::Relaxed,
                      );
@@ -345,7 +890,7 @@ index 822cc61..69323d9 100644
                      let mut item_outputs = Vec::new();
                      for item in parsed.items {
                          item_outputs.push((item.id, item.output));
-@@ -765,7 +817,8 @@ pub fn process(
+@@ -765,7 +938,8 @@ pub fn process(
                          parsed.fallback_indices
                      };
                      let mut input_position = 0usize;
@@ -355,7 +900,7 @@ index 822cc61..69323d9 100644
                          let Some(job) = work
                              .jobs
                              .iter()
-@@ -782,16 +835,16 @@ pub fn process(
+@@ -782,16 +956,16 @@ pub fn process(
                              continue;
                          };
                          if input.text.chars().count() < min_length {
@@ -375,7 +920,7 @@ index 822cc61..69323d9 100644
                                          [tracker_index]
                                  }
                              };
-@@ -804,12 +857,6 @@ pub fn process(
+@@ -804,12 +978,6 @@ pub fn process(
                          }
                          let pos = input_position;
                          input_position += 1;
@@ -388,3 +933,163 @@ index 822cc61..69323d9 100644
                          let slot = match tracker_kind {
                              stage::GroupKind::Page => {
                                  &mut result_tracking.page[tracker_group].paragraph[id.index]
+@@ -917,7 +1085,7 @@ pub fn process(
+                             );
+                             let fallback_token_count = request.paragraph_token_count;
+                             let (args, kwargs) = Python::attach(|py| {
+-                                request_args(py, &prompt, fallback_token_count, false)
++                                request_args(py, &prompt, fallback_token_count, false, None)
+                             })?;
+                             let pool = Arc::clone(&pool_b);
+                             let flag = flag.clone();
+@@ -934,7 +1102,7 @@ pub fn process(
+                                         job_id,
+                                         args,
+                                         Some(kwargs),
+-                                        1_048_576 - fallback_token_count as i64,
++                                        -(fallback_token_count as i64),
+                                         move || !flag.is_cancelled(),
+                                     )
+                                     .await;
+@@ -978,21 +1146,15 @@ pub fn process(
+                                     }
+                                 }
+                             });
++                            if b_tasks.len() >= workers {
++                                let joined = b_tasks.join_next().await.expect("fallback was spawned");
++                                collect_fallback(joined.map_err(py_error)??, &mut outputs, &mut pool_b_errors);
++                            }
+                         }
+                     }
+                 }
+                 while let Some(joined) = b_tasks.join_next().await {
+-                    match joined.map_err(py_error)?? {
+-                        PoolBOutcome::Done(Some(output)) => outputs.push(output),
+-                        PoolBOutcome::Done(None) => {}
+-                        PoolBOutcome::PythonError {
+-                            page,
+-                            paragraph,
+-                            message,
+-                        } => {
+-                            pool_b_errors.insert((page, paragraph), message);
+-                        }
+-                    }
++                    collect_fallback(joined.map_err(py_error)??, &mut outputs, &mut pool_b_errors);
+                 }
+                 Ok::<_, PyErr>((outputs, pool_b_errors))
+             });
+@@ -1006,7 +1168,8 @@ pub fn process(
+                     Err(error)
+                 }
+             }
+-        })?;
++        },
++    )?;
+
+     let hallucination_ids = Python::attach(|py| -> PyResult<Vec<u64>> {
+         let mut regex = RegexService {
+@@ -1188,4 +1351,3 @@ pub fn process(
+         ),
+     ))
+ }
+-
+diff --git a/rust/py_bridge/src/translation/ordinary.rs b/rust/py_bridge/src/translation/ordinary.rs
+index b902725..5d4c350 100644
+--- a/rust/py_bridge/src/translation/ordinary.rs
++++ b/rust/py_bridge/src/translation/ordinary.rs
+@@ -1032,16 +1032,21 @@ fn compose_input_text(parts: &[InputTextPart]) -> String {
+     babeldoc_pipeline_stages::translation::python_semantics::python_strip(&collapsed).to_owned()
+ }
+
+-fn origin_fields(origin: &ParagraphOrigin) -> (Option<String>, Option<String>, bool) {
++fn origin_fields(origin: &ParagraphOrigin, semantic_titles: bool) -> (Option<String>, Option<String>, bool) {
+     match origin {
+         ParagraphOrigin::DocumentText {
+             debug_id,
+             raw_layout_label,
++            layout_role,
+             ..
+         } => {
+             let debug_id = (!debug_id.0.is_empty()).then(|| debug_id.0.clone());
+             let label = (!raw_layout_label.is_empty()).then(|| raw_layout_label.clone());
+-            let is_title = label.as_deref() == Some("title");
++            let is_title = if semantic_titles {
++                matches!(layout_role, babeldoc_ir::ParagraphLayoutRole::Title)
++            } else {
++                label.as_deref() == Some("title")
++            };
+             (debug_id, label, is_title)
+         }
+         ParagraphOrigin::ContentFilterHint { .. } => (None, None, false),
+@@ -1058,6 +1063,7 @@ pub(crate) fn collect(
+     allow_rich: bool,
+     min_text_length: usize,
+     llm_only_recent_title_admission: bool,
++    semantic_titles: bool,
+     mapper: &FontMapperHandle,
+ ) -> PyResult<(Vec<Job>, Vec<usize>, usize)> {
+     let mut jobs = Vec::new();
+@@ -1075,19 +1081,13 @@ pub(crate) fn collect(
+             title_hint_text(title.unicode),
+         )
+     });
+-    babeldoc_ir::known_wrong!(
+-        id = "H15",
+-        stage = "Translation",
+-        summary = "Matches literal layout_label == \"title\" in document order and updates SharedContextRoot first/recent title hints differently between ordinary and llm_only",
+-        stage2_note = "Scope document/local title hints uniformly via ParagraphLayoutRole::Title",
+-    );
+     if first.is_none() {
+         'find_first: for page in document.pages() {
+             for paragraph in page.paragraphs() {
+                 if *paragraph.ocr_state() == babeldoc_ir::ParagraphOcrState::InvisibleMetadataSkip {
+                     continue;
+                 }
+-                let (debug_id, label, is_title) = origin_fields(paragraph.origin());
++                let (debug_id, label, is_title) = origin_fields(paragraph.origin(), semantic_titles);
+                 if is_title {
+                     let snapshot =
+                         babeldoc_pipeline_stages::runtime::shared_context::TitleContextSnapshot {
+@@ -1124,7 +1124,7 @@ pub(crate) fn collect(
+                 String::new()
+             };
+             let vertical = *paragraph.vertical();
+-            let (debug_id, label, title_paragraph) = origin_fields(paragraph.origin());
++            let (debug_id, label, title_paragraph) = origin_fields(paragraph.origin(), semantic_titles);
+             let box_y2 = paragraph.bounding_box().map(|b| b.y2);
+             let invisible_metadata = *paragraph.ocr_state()
+                 == babeldoc_ir::ParagraphOcrState::InvisibleMetadataSkip;
+@@ -1380,6 +1380,7 @@ pub fn process(
+         allow_rich,
+         min_length,
+         false,
++        true,
+         mapper,
+     )?;
+     let workers = config
+diff --git a/rust/py_bridge/src/translation_service.rs b/rust/py_bridge/src/translation_service.rs
+index 0347ef8..10d034c 100644
+--- a/rust/py_bridge/src/translation_service.rs
++++ b/rust/py_bridge/src/translation_service.rs
+@@ -24,11 +24,20 @@ impl TranslatorPoolPair {
+         stage: impl Into<String>,
+         workers: usize,
+         shared_context: SharedContextRoot,
++    ) -> Self {
++        Self::with_gate(service, stage, PriorityGate::new(workers), shared_context)
++    }
++
++    pub fn with_gate(
++        service: PythonService,
++        stage: impl Into<String>,
++        gate: PriorityGate,
++        shared_context: SharedContextRoot,
+     ) -> Self {
+         Self {
+             service,
+             stage: stage.into(),
+-            gate: PriorityGate::new(workers),
++            gate,
+             shared_context,
+         }
+     }

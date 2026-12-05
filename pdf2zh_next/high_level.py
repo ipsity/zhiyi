@@ -29,19 +29,25 @@ from rich.logging import RichHandler
 
 from pdf2zh_next.config.model import SettingsModel
 from pdf2zh_next.desktop_assets import use_zh_font_family
+from pdf2zh_next.translation_profile import TranslationProfile
 from pdf2zh_next.translator import get_term_translator
 from pdf2zh_next.translator import get_translator
+from pdf2zh_next.translator.document_dispatch import DispatchLane
+from pdf2zh_next.translator.document_dispatch import DocumentDispatch
 from pdf2zh_next.translator.rate_limiter.adaptive import AdaptiveLimiter
 from pdf2zh_next.utils import asynchronize
 
 
 def _shared_document_run_context(config):
     context = _babeldoc_run_context(config)
-    if isinstance(getattr(config.translator, "admission", None), AdaptiveLimiter):
-        # BabelDOC 0.8.1 keeps the dispatcher objects in Rust. Share the
-        # executor before either dispatcher can submit work.
+    admission = getattr(config.translator, "admission", None)
+    if isinstance(admission, AdaptiveLimiter):
+        # Rust retains these dispatcher objects. Replace their executor endpoints
+        # before either can submit a translation callback.
         context.dispatcher_b.pool.shutdown()
-        context.dispatcher_b.pool = context.dispatcher_a.pool
+        dispatch = DocumentDispatch(context.dispatcher_a.pool, admission)
+        context.dispatcher_a.pool = DispatchLane(dispatch, 0)
+        context.dispatcher_b.pool = DispatchLane(dispatch, 1)
     return context
 
 
@@ -199,11 +205,31 @@ def _translate_wrapper(
         cancel_t.start()
 
         async def translate_wrapper_async():
+            profile = None
+            if settings._paragraph_report:
+                import pymupdf
+
+                with pymupdf.open(file) as doc:
+                    profile = TranslationProfile(doc.page_count)
+
+            def request_metrics():
+                metrics = admission.snapshot() if admission is not None else {}
+                if profile is not None:
+                    metrics["performance"] = profile.snapshot()
+                    metrics["batch_limits"] = getattr(
+                        config, "_zhiyi_batch_limits", None
+                    )
+                    metrics["batch_policy"] = getattr(
+                        config, "_zhiyi_batch_policy", None
+                    )
+                    metrics["batch_plan"] = getattr(config, "_zhiyi_batch_stats", None)
+                return metrics
+
             async def report_activity():
                 while True:
                     await asyncio.sleep(1)
                     pipe_progress_send.send(
-                        {"type": "request_activity", **admission.snapshot()}
+                        {"type": "request_activity", **request_metrics()}
                     )
 
             activity = (
@@ -213,13 +239,15 @@ def _translate_wrapper(
             )
             try:
                 async for event in babeldoc_translate(config):
+                    if profile is not None:
+                        profile.observe(event)
                     if admission is not None:
                         admission.raise_if_stopped()
                     logger.debug(f"sub process generate event: {event}")
                     if event["type"] == "error":
                         if activity is not None:
                             pipe_progress_send.send(
-                                {"type": "request_activity", **admission.snapshot()}
+                                {"type": "request_activity", **request_metrics()}
                             )
                         # Convert babeldoc error to structured exception
                         error_msg = str(event.get("error", "Unknown babeldoc error"))
@@ -317,8 +345,8 @@ def _translate_wrapper(
                             ]
 
                         event["token_usage"] = token_usage
-                        if admission is not None:
-                            event["request_metrics"] = admission.snapshot()
+                        if admission is not None or profile is not None:
+                            event["request_metrics"] = request_metrics()
                         pipe_progress_send.send(event)
                         break
                     pipe_progress_send.send(event)
@@ -334,7 +362,7 @@ def _translate_wrapper(
                 try:
                     if activity is not None and not cancel_event.is_set():
                         pipe_progress_send.send(
-                            {"type": "request_activity", **admission.snapshot()}
+                            {"type": "request_activity", **request_metrics()}
                         )
                     pipe_progress_send.send(error)
                 except Exception as pipe_err:
@@ -345,6 +373,8 @@ def _translate_wrapper(
                 if activity is not None:
                     activity.cancel()
                     await asyncio.gather(activity, return_exceptions=True)
+                if profile is not None:
+                    profile.close()
 
         # Run the async translation in the subprocess's event loop
         try:
@@ -714,10 +744,19 @@ def create_babeldoc_config(settings: SettingsModel, file: Path) -> BabelDOCConfi
 
         babeldoc_config.paragraph_report = settings._paragraph_report
         checkpoint = getattr(translator, "checkpoint", None)
-        if checkpoint is not None and getattr(_rust_il, "ZHIYI_PAGE_BATCHING", 0) >= 4:
+        marker = getattr(_rust_il, "ZHIYI_PAGE_BATCHING", 0)
+        if checkpoint is not None and marker >= 7:
+            policy = checkpoint.batch_policy(translator.model_budget.batch_policy())
+            babeldoc_config._zhiyi_batch_limits = policy["limits"]
+            babeldoc_config._zhiyi_batch_policy = policy
+            logger.info("Desktop batch policy %s", policy)
+        elif checkpoint is not None and marker >= 4:
             babeldoc_config._zhiyi_batch_limits = checkpoint.batch_limits(
                 _DESKTOP_BATCH_LIMITS
             )
+            logger.warning("BabelDOC patch level %s uses the older desktop batch planner", marker)
+        elif checkpoint is not None:
+            logger.warning("BabelDOC patch level %s has no desktop batch planner", marker)
     return babeldoc_config
 
 
