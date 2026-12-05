@@ -6,6 +6,7 @@ import openai
 import pytest
 from pdf2zh_next.translator.document_checkpoint import DocumentCheckpoint
 from pdf2zh_next.translator.document_checkpoint import batch_reply
+from pdf2zh_next.translator.document_checkpoint import batch_reply_diagnostics
 from pdf2zh_next.translator.rate_limiter.adaptive import AdaptiveLimiter
 from test_translation_concurrency import _make_translator
 
@@ -13,6 +14,29 @@ from test_translation_concurrency import _make_translator
 def batch(size):
     rows = [{"id": i, "input": f"Paragraph {i}"} for i in range(size)]
     return "## Here is the input:\n\n" + json.dumps(rows)
+
+
+def test_batch_reply_diagnostics_classify_truncation_and_bad_rows():
+    diagnostics = batch_reply_diagnostics(
+        batch(4),
+        '[{"id":0,"output":"译文"},{"id":1,"output":" "},'
+        '{"id":1,"output":"重复"},{"id":8,"output":"额外"},{"id":2,"output":"未完',
+    )
+    assert diagnostics == {
+        "batch_json_parse_errors": 1,
+        "batch_partial_json_recoveries": 1,
+        "batch_missing_items": 2,
+        "batch_duplicate_items": 1,
+        "batch_empty_outputs": 1,
+        "batch_unexpected_items": 1,
+    }
+
+
+def test_batch_reply_diagnostics_classify_invalid_json_without_recovery():
+    diagnostics = batch_reply_diagnostics(batch(2), "not json")
+    assert diagnostics["batch_json_parse_errors"] == 1
+    assert diagnostics["batch_partial_json_recoveries"] == 0
+    assert diagnostics["batch_missing_items"] == 2
 
 
 def test_partial_response_retains_unique_nonempty_items():
