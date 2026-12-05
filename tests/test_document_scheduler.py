@@ -244,7 +244,12 @@ def test_document_queue_repairs_and_resumes_actual_pdf(tmp_path, monkeypatch):
         after_cooldown = [
             at for _, kind, _, at in starts if kind != "probe" and at > limited[1]
         ]
-        assert min(after_cooldown) - limited[1] >= 0.58
+        assert min(after_cooldown) - limited[1] < 0.58
+        retries = [
+            at for _, _, prompt, at in starts
+            if prompt == indexed[limited[0]][1] and at > limited[1]
+        ]
+        assert retries and min(retries) - limited[1] >= 0.58
         assert any(
             at < unavailable[1] + 1 and prompt != indexed[unavailable[0]][1]
             for _, kind, prompt, at in starts

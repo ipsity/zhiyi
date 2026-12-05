@@ -16,7 +16,6 @@ from pdf2zh_next.translator.document_checkpoint import batch_reply
 from pdf2zh_next.translator.model_budget import SINGLE_INPUT
 from pdf2zh_next.translator.model_budget import ModelBudget
 from pdf2zh_next.translator.model_budget import estimate_tokens
-from pdf2zh_next.translator.model_budget import optional_limit
 from pdf2zh_next.translator.model_budget import split_single_prompt
 from pdf2zh_next.translator.rate_limiter.adaptive import MAX_ADAPTIVE_REQUESTS
 from pdf2zh_next.translator.rate_limiter.adaptive import AdaptiveLimiter
@@ -66,6 +65,9 @@ class TranslationHTTPClient(httpx.Client):
                 admission,
                 status=status,
                 retry_after=_retry_after(response.headers) if status == 429 else None,
+                rate_limit_scope=_rate_limit_scope(
+                    status, response.headers if response is not None else None
+                ),
                 track_result=deferred,
                 quota_headers=response.headers if response is not None else None,
                 reserved_tokens=reserved,
@@ -75,6 +77,25 @@ class TranslationHTTPClient(httpx.Client):
 
     def _send_attempt(self, request, **kwargs):
         return super().send(request, **kwargs)
+
+
+def _rate_limit_scope(status, headers):
+    """Only explicit provider scope metadata can establish a shared limit."""
+    if status != 429 or headers is None:
+        return "request"
+    scope = headers.get("x-ratelimit-scope", "").strip().lower()
+    scope = scope if scope in {"api-key", "model", "account"} else "request"
+    logger.warning(
+        "HTTP status=%s retry_after_raw=%r retry_after_ms_raw=%r "
+        "retry_after_seconds=%s reason=%s cooldown_scope=%s",
+        status,
+        headers.get("retry-after"),
+        headers.get("retry-after-ms"),
+        _retry_after(headers),
+        "explicit-shared-scope" if scope != "request" else "unconfirmed-scope",
+        scope,
+    )
+    return scope
 
 
 def _is_retryable(error: Exception) -> bool:
@@ -211,8 +232,12 @@ class OpenAITranslator(BaseTranslator):
         self.admission = admission or AdaptiveLimiter(
             fixed or MAX_ADAPTIVE_REQUESTS,
             fixed=fixed is not None,
-            requests_per_minute=optional_limit("ZHIYI_API_RPM"),
-            tokens_per_minute=optional_limit("ZHIYI_API_TPM"),
+        )
+        engine = settings.translate_engine_settings
+        self.admission.configure_target(
+            engine.openai_base_url or "https://api.openai.com/v1",
+            engine.openai_api_key or "",
+            engine.openai_model,
         )
         self.model_budget = (
             ModelBudget.for_endpoint(
@@ -434,9 +459,6 @@ class OpenAITranslator(BaseTranslator):
                     ) >= _MAX_ATTEMPTS or not _is_retryable(error):
                         raise
                     self.admission.count_retry()
-                    if isinstance(error, openai.RateLimitError):
-                        # The transport recorded the shared cooldown before releasing its slot.
-                        continue
                     headers = getattr(getattr(error, "response", None), "headers", None)
                     retry_after = _retry_after(headers) if headers is not None else None
                     delay = max(2 ** (attempt - 1), retry_after or 0)
@@ -628,6 +650,7 @@ class OpenAITranslator(BaseTranslator):
                 permit,
                 status=status,
                 retry_after=_retry_after(headers) if status == 429 else None,
+                rate_limit_scope=_rate_limit_scope(status, headers),
                 track_result=True,
                 quota_headers=headers,
                 reserved_tokens=cost,

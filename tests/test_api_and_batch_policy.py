@@ -44,8 +44,10 @@ def test_long_fallback_preserves_text_boundaries_and_markup():
     assert all(part.count("<style") == part.count("</style>") for part in reconstructed)
 
 
-def test_header_budget_blocks_a_second_http_attempt(monkeypatch):
+def test_header_budget_does_not_block_a_second_http_attempt(monkeypatch):
     launches = []
+    monkeypatch.setattr("pdf2zh_next.translator.rate_limiter.adaptive.time",
+                        type("Clock", (), {"monotonic": staticmethod(lambda: 1.0)}))
 
     def send(_client, request, **_kwargs):
         launches.append(time.monotonic())
@@ -63,7 +65,7 @@ def test_header_budget_blocks_a_second_http_attempt(monkeypatch):
     with TranslationHTTPClient(AdaptiveLimiter()) as client:
         client.get("https://test.invalid")
         client.get("https://test.invalid")
-    assert launches[1] - launches[0] >= 0.14
+    assert len(launches) == 2
 
 
 def test_connection_probe_adopts_supported_output_parameter(monkeypatch):
@@ -112,14 +114,14 @@ def test_batch_truncation_widens_only_within_the_planned_ceiling():
     assert gate.batch_output_limit(800, 1100) == 1100
 
 
-def test_document_admission_charges_full_cost_once():
-    gate = AdaptiveLimiter(8, fixed=True, tokens_per_minute=100)
-    first, delay = gate.try_start(80)
+def test_document_admission_only_limits_concurrency():
+    gate = AdaptiveLimiter(2, fixed=True)
+    first, delay = gate.try_start(80000)
     assert first is not None and delay == 0
-    assert gate.try_start(30)[0] is None
-    gate.release(first, status=200, reserved_tokens=80)
-    assert gate.try_start(30)[0] is None
-    assert gate.snapshot()["attempts"] == gate.snapshot()["dispatch_admissions"] == 1
+    assert gate.try_start(30000)[0] is not None
+    assert gate.try_start(1)[0] is None
+    gate.release(first, status=200, reserved_tokens=80000)
+    assert gate.try_start(30000)[0] is not None
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Requires Windows DPAPI")

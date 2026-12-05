@@ -1,5 +1,6 @@
 """Adaptive admission for all HTTP attempts made by one translator."""
 
+import hashlib
 import logging
 import re
 import time
@@ -9,7 +10,9 @@ from math import ceil
 from statistics import median
 from threading import Condition
 from threading import Event
+from threading import Lock
 from typing import NamedTuple
+from weakref import WeakValueDictionary
 
 logger = logging.getLogger(__name__)
 MAX_ADAPTIVE_REQUESTS = 32
@@ -29,14 +32,21 @@ class _QuotaWindow:
     interval: float
 
 
+class _SharedCooldown:
+    def __init__(self):
+        self.until = 0.0
+
+
+_scope_lock = Lock()
+_scope_states = WeakValueDictionary()
+
+
 class AdaptiveLimiter:
     def __init__(
         self,
         maximum: int = MAX_ADAPTIVE_REQUESTS,
         *,
         fixed: bool = False,
-        requests_per_minute: int | None = None,
-        tokens_per_minute: int | None = None,
     ) -> None:
         self._condition = Condition()
         self._maximum = maximum
@@ -48,9 +58,6 @@ class AdaptiveLimiter:
         self._active_tokens = 0
         self._dispatch_admissions = 0
         self._quota_windows = {}
-        self._minute_limits = (requests_per_minute, tokens_per_minute)
-        self._minute_starts = deque()
-        self._minute_tokens = 0
         self._waiting = 0
         self._dispatch_waiting = self._peak_dispatch_waiting = 0
         self._workers = self._peak_workers = 0
@@ -58,8 +65,11 @@ class AdaptiveLimiter:
         self._fallback_time = 0.0
         self._dispatch_wait = self._admission_wait = self._network_time = 0.0
         self._batch_requests = self._batch_input_tokens = 0
+        self._stable_limit = None
         self._generation = 0
-        self._cooldown_until = 0.0
+        self._scopes = {
+            name: _SharedCooldown() for name in ("api-key", "model", "account")
+        }
         self._busy_since = None
         self._last_response = None
         self._successes = 0
@@ -77,6 +87,27 @@ class AdaptiveLimiter:
         self._accepted_tokens = 0
         self._source_tokens = 0
         self._effective_requests = 0
+
+    def configure_target(self, endpoint: str, api_key: str, model: str) -> None:
+        # Never retain credentials in diagnostics or registry keys.
+        credential = hashlib.sha256(api_key.encode()).hexdigest()
+        with _scope_lock:
+            for scope in self._scopes:
+                key = (
+                    endpoint.rstrip("/"),
+                    credential,
+                    model if scope == "model" else "",
+                    scope,
+                )
+                state = _scope_states.get(key)
+                if state is None:
+                    state = _SharedCooldown()
+                    _scope_states[key] = state
+                self._scopes[scope] = state
+
+    def _shared_ready_at(self):
+        with _scope_lock:
+            return max(state.until for state in self._scopes.values())
 
     @property
     def maximum(self) -> int:
@@ -144,7 +175,6 @@ class AdaptiveLimiter:
         """Make one nonblocking admission decision for the document scheduler."""
         with self._condition:
             self.raise_if_stopped()
-            self._check_token_limit(tokens)
             now = time.monotonic()
             delay = self._ready_at(now, tokens) - now
             if delay > 0:
@@ -153,43 +183,10 @@ class AdaptiveLimiter:
             self._dispatch_wait += wait
             return self._begin(now, now, tokens), 0.0
 
-    def _check_token_limit(self, tokens):
-        if self._minute_limits[1] and tokens > self._minute_limits[1]:
-            raise ValueError("翻译请求预估 Token 超过配置的每分钟额度")
-        if any(
-            tokens > window.capacity
-            for resource, window in self._quota_windows.items()
-            if resource != "requests"
-        ):
-            raise ValueError("翻译请求预估 Token 超过服务商配额")
-
     def _ready_at(self, now: float, tokens: int):
         if self._active >= self.limit:
             return float("inf")
-        return max(self._cooldown_until, self._quota_ready_at(now, tokens))
-
-    def _quota_ready_at(self, now: float, tokens: int) -> float:
-        ready_at = now
-        for resource, window in self._quota_windows.items():
-            if now >= window.resets_at:
-                # Keep the known cap while the next response refreshes the window.
-                window.remaining = window.capacity
-                window.resets_at = now + window.interval
-            cost = 1 if resource == "requests" else tokens
-            if window.remaining < cost:
-                ready_at = max(ready_at, window.resets_at)
-        while self._minute_starts and self._minute_starts[0][0] <= now - 60:
-            self._minute_tokens -= self._minute_starts.popleft()[1]
-        rpm, tpm = self._minute_limits
-        if (rpm and len(self._minute_starts) >= rpm) or (
-            tpm and self._minute_tokens + tokens > tpm
-        ):
-            ready_at = (
-                max(ready_at, self._minute_starts[0][0] + 60)
-                if self._minute_starts
-                else float("inf")
-            )
-        return ready_at
+        return max(now, self._shared_ready_at())
 
     def _observe_quota(self, headers, now: float) -> None:
         for resource in ("requests", "tokens", "project-tokens"):
@@ -211,18 +208,8 @@ class AdaptiveLimiter:
                     continue
             except (KeyError, ValueError):
                 continue
-            previous = self._quota_windows.get(resource)
-            outstanding = (
-                self._active if resource == "requests" else self._active_tokens
-            )
-            balance = min(capacity, remaining) - outstanding
-            interval = delay
-            if previous and now < previous.resets_at:
-                balance = min(previous.remaining, balance)
-                delay = min(delay, previous.resets_at - now)
-                interval = max(interval, previous.interval)
             self._quota_windows[resource] = _QuotaWindow(
-                balance, now + delay, capacity, interval
+                remaining, now + delay, capacity, delay
             )
 
     def record_batch_request(self, tokens: int) -> None:
@@ -263,9 +250,11 @@ class AdaptiveLimiter:
                 "http_network_seconds": round(self._network_time, 3),
                 "retry_wait_seconds": round(self._retry_wait, 3),
                 "fallback_seconds": round(self._fallback_time, 3),
-                "quota_wait_seconds": round(
-                    min(60, self._quota_ready_at(now, 1) - now), 3
-                ),
+                "quota_wait_seconds": 0.0,
+                "quota_remaining": {
+                    resource: window.remaining
+                    for resource, window in self._quota_windows.items()
+                },
                 "dispatch_admissions": self._dispatch_admissions,
                 "batch_requests": self._batch_requests,
                 "batch_input_tokens": self._batch_input_tokens,
@@ -306,7 +295,10 @@ class AdaptiveLimiter:
                 else None,
                 "limit_changes": list(self._limit_changes),
                 "seconds_since_response": idle,
-                "cooldown_seconds": ceil(max(0, self._cooldown_until - now)),
+                "cooldown_seconds": ceil(max(0, self._shared_ready_at() - now)),
+                "cooldown_scopes": [
+                    scope for scope, state in self._scopes.items() if state.until > now
+                ],
             }
 
     def acquire(self, tokens: int = 1) -> Admission:
@@ -317,7 +309,6 @@ class AdaptiveLimiter:
             try:
                 while True:
                     self.raise_if_stopped()
-                    self._check_token_limit(tokens)
                     now = time.monotonic()
                     delay = self._ready_at(now, tokens) - now
                     if delay <= 0:
@@ -332,12 +323,6 @@ class AdaptiveLimiter:
             self._busy_since = now
         self._active += 1
         self._active_tokens += tokens
-        if any(self._minute_limits):
-            self._minute_starts.append((now, tokens))
-            self._minute_tokens += tokens
-        for resource, window in self._quota_windows.items():
-            cost = 1 if resource == "requests" else tokens
-            window.remaining -= cost
         self._attempts += 1
         if self._first_request is None:
             self._first_request = now
@@ -354,6 +339,7 @@ class AdaptiveLimiter:
         track_result: bool = False,
         quota_headers=None,
         reserved_tokens: int = 1,
+        rate_limit_scope: str = "request",
     ):
         with self._condition:
             self._active -= 1
@@ -379,7 +365,14 @@ class AdaptiveLimiter:
             if status == 429:
                 self._rate_limits += 1
                 if not self._stopped.is_set():
-                    self._on_rate_limit(now, retry_after)
+                    if (
+                        rate_limit_scope in {"api-key", "model", "account"}
+                        and retry_after is not None
+                    ):
+                        with _scope_lock:
+                            state = self._scopes[rate_limit_scope]
+                            state.until = max(state.until, now + retry_after)
+                    self._on_rate_limit(admission, now, retry_after)
             elif successful and not track_result:
                 self._on_success(admission)
             self._condition.notify_all()
@@ -394,26 +387,29 @@ class AdaptiveLimiter:
             if (
                 self._waiting or self._dispatch_waiting
             ) and self._successes == self.limit:
+                self._stable_limit = self.limit
                 self._successes = 0
                 self._set_limit(
                     min(self._maximum, (3 * self.limit + 1) // 2),
                     "completed concurrency-sized success count",
                 )
 
-    def _on_rate_limit(self, now: float, retry_after: float | None) -> None:
+    def _on_rate_limit(
+        self, admission: Admission, now: float, retry_after: float | None
+    ) -> None:
         # Requests already in flight can finish, but their results must not
         # erase the 429 streak or refill the success count for a new wave.
+        if admission.generation != self._generation:
+            return
         self._generation += 1
         self._successes = 0
         self._consecutive_429 += 1
-        delay = (
-            retry_after
-            if retry_after is not None
-            else 2 ** min(self._consecutive_429 - 1, 3)
-        )
-        self._cooldown_until = max(self._cooldown_until, now + delay)
         if not self._fixed:
-            self._set_limit(max(1, (7 * self.limit + 9) // 10), "HTTP 429")
+            target = max(1, min(self.limit - 1, (7 * self.limit + 9) // 10))
+            if self._stable_limit is not None and self._stable_limit < self.limit:
+                target = self._stable_limit
+            self._stable_limit = None
+            self._set_limit(target, "HTTP 429")
 
     def record_result(
         self,

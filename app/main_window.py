@@ -393,7 +393,7 @@ class MainWindow(QMainWindow):
                     f" · {idle} 秒未回包" if idle is not None and idle >= 10 else ""
                 )
                 if cooldown and event["waiting"]:
-                    activity = f" · 暂停发新请求 {cooldown} 秒"
+                    activity = f" · 服务商共享配额冷却 {cooldown} 秒"
                 self.translate_page.set_status(
                     f"{self._paragraph_progress} · 请求中 {event['in_flight']} · 排队 {event['waiting']}{activity}"
                 )

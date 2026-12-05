@@ -2104,7 +2104,7 @@ index 822cc61..cda103f 100644
 +                loop {
 +                    flag.checkpoint()?;
 +                    let mut deadline = None::<Instant>;
-+                    // Rotate tasks blocked by a per-task retry deadline or a larger TPM cost.
++                    // Rotate tasks blocked by a per-task retry deadline or admission.
 +                    let mut remaining = queue.len();
 +                    while requests.len() < workers && remaining > 0 {
 +                        flag.checkpoint()?;
@@ -2531,9 +2531,9 @@ index 822cc61..cda103f 100644
 +                    let exhausted = SingleFailure::retry_kind(&status);
 +                    if exhausted.is_some() && task.attempts < 3 {
 +                        let base = f64::from(1 << (task.attempts - 1));
-+                        let delay = if status == "transient" {
-+                            base.max(retry_after.unwrap_or_default()).min(86400.0)
-+                        } else { 0.0 }; // Throttling already updates the shared cooldown.
++                        let delay =
++                            base.max(retry_after.unwrap_or_default()).min(86400.0);
++                        // Retry deadlines belong to queued tasks, not workers.
 +                        if let Some(gate) = gate {
 +                            Python::attach(|py| {
 +                                gate.bind(py)
