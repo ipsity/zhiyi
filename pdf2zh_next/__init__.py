@@ -1,5 +1,5 @@
-from pdf2zh_next.config import ConfigManager
 from pdf2zh_next.config import BasicSettings
+from pdf2zh_next.config import ConfigManager
 from pdf2zh_next.config import OpenAICompatibleSettings
 from pdf2zh_next.config import OpenAISettings
 from pdf2zh_next.config import PDFSettings

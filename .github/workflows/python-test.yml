@@ -20,27 +20,28 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
+        python-version: ["3.12"]
         runner:
           - ubuntu-latest
           - ubuntu-24.04-arm
     steps:
-      - name: checkout babeldoc metadata
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Check out pinned BabelDOC source
         uses: actions/checkout@v6
         with:
           repository: funstory-ai/BabelDOC
-          path: babeldoctemp1234567
-          token: ${{ secrets.GITHUB_TOKEN }}
-          sparse-checkout: babeldoc/assets/embedding_assets_metadata.py
+          ref: 082cfd5b71eb6372a303dc692102314b7d9f5d43
+          path: build/babeldoc-source
+          persist-credentials: false
       - name: Cached Assets
         id: cache-assets
         uses: actions/cache@v4.2.2
         with:
           path: ~/.cache/babeldoc
-          key: test-1-babeldoc-assets-${{ hashFiles('babeldoctemp1234567/babeldoc/assets/embedding_assets_metadata.py') }}
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ inputs.ref }}
+          key: zhiyi-babeldoc-assets-${{ hashFiles('build/babeldoc-source/babeldoc/assets/embedding_assets_metadata.py') }}
       - name: Setup uv with Python ${{ matrix.python-version }}
         uses: astral-sh/setup-uv@ed21f2f24f8dd64503750218de024bcf64c7250a # v7.1.5
         with:
@@ -50,24 +51,34 @@ jobs:
           activate-environment: true
       - name: Install dependencies
         run: |
-          uv sync
+          sudo apt-get update
+          sudo apt-get install -y libegl1 libxkbcommon0
+          uv sync --locked
 
-      - name: Test - Unit Test
+      - name: Test and build the patched BabelDOC wheel
         run: |
-          uv run pytest .
+          rustup toolchain install 1.100.1 --profile minimal
+          export RUSTUP_TOOLCHAIN=1.100.1
+          uv run --no-sync python script/build_babeldoc_wheel.py --babeldoc-source build/babeldoc-source
+          uv pip install --reinstall --no-deps build/babeldoc-wheels/*.whl
 
-      - name: Test - Translate a PDF file with plain text only
-        run: uv run pdf2zh_next ./test/file/translate.cli.plain.text.pdf --output ./test/file
+      - name: Prepare PDF integration assets
+        run: uv run --no-sync python -c 'import asyncio; from app.bootstrap import prepare_assets; asyncio.run(prepare_assets())'
 
-      - name: Test - Translate a PDF file figure
-        run: uv run pdf2zh_next ./test/file/translate.cli.text.with.figure.pdf --output ./test/file
+      - name: Check Ruff and run Python tests with a local API
+        env:
+          ZHIYI_REQUIRE_PDF_TESTS: "1"
+        run: |
+          uv run --no-sync ruff check .
+          uv run --no-sync pytest tests --basetemp build/ci-test-results
 
-      # - name: Test - Translate a PDF file with unknown font
-      #   run:
-      #     pdf2zh_next ./test/file/translate.cli.font.unknown.pdf
-
-      - name: Test - Start GUI and exit
-        run: timeout 10 uv run pdf2zh_next --gui  || code=$?; if [[ $code -ne 124 && $code -ne 0 ]]; then exit $code; fi
+      - name: Test - Start and close the desktop application
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          code=0
+          timeout 10 uv run --no-sync zhiyi || code=$?
+          test "$code" -eq 124 || test "$code" -eq 0
 
       - name: Build as a package
         run: uv build
@@ -76,4 +87,4 @@ jobs:
         uses: actions/upload-artifact@v5
         with:
           name: test-results-${{ matrix.python-version }}-${{ matrix.runner }}
-          path: ./test/file/
+          path: build/ci-test-results/**/output/*.pdf

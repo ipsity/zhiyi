@@ -119,6 +119,7 @@ class AdaptiveLimiter:
             self._batch_truncated += int(batch)
 
     def batch_output_limit(self, initial: int, ceiling: int) -> int:
+        """Widen output after truncation within the planner's context ceiling."""
         with self._condition:
             if (
                 self._batch_truncated

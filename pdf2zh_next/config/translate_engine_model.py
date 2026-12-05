@@ -3,9 +3,9 @@ import re
 import typing
 from dataclasses import dataclass
 from inspect import getdoc
+from types import NoneType
 from typing import Literal
 from typing import TypeAlias
-from types import NoneType
 
 from pydantic import BaseModel
 from pydantic import Field

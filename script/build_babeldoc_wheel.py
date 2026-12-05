@@ -53,7 +53,7 @@ def main() -> None:
         env["GIT_CEILING_DIRECTORIES"] = str(tmp)
         subprocess.run([git, "apply", str(patch)], cwd=checkout, env=env, check=True)
         bridge = checkout / "rust" / "py_bridge" / "src" / "lib.rs"
-        if '"ZHIYI_PAGE_BATCHING", 10' not in bridge.read_text(encoding="utf-8"):
+        if '"ZHIYI_PAGE_BATCHING", 11' not in bridge.read_text(encoding="utf-8"):
             raise RuntimeError("The document scheduler patch was not applied.")
         env.setdefault("CARGO_TARGET_DIR", str(ROOT / "build" / "babeldoc-native"))
         if sys.platform == "win32" and not env.get("CFLAGS_x86_64_pc_windows_msvc"):
@@ -73,6 +73,27 @@ def main() -> None:
             cargo_home = Path(env.get("CARGO_HOME", Path.home() / ".cargo"))
             zlib = next(cargo_home.glob("registry/src/*/libz-sys-*/src/zlib/zlib.h"))
             env["INCLUDE"] = f"{zlib.parent};{env.get('INCLUDE', '')}"
+        test_env = {**env, "PYO3_PYTHON": sys.executable}
+        test_env.pop("PYO3_BUILD_EXTENSION_MODULE", None)
+        subprocess.run(
+            [
+                cargo,
+                "test",
+                "--locked",
+                "--profile",
+                "fastopt",
+                "--lib",
+                "-p",
+                "babeldoc-pipeline-stages",
+                "-p",
+                "babeldoc-py-bridge",
+                "--manifest-path",
+                "rust/Cargo.toml",
+            ],
+            cwd=checkout,
+            env=test_env,
+            check=True,
+        )
         subprocess.run(
             [
                 uv,
@@ -85,6 +106,8 @@ def main() -> None:
                 "--profile",
                 "fastopt",
                 "--locked",
+                "--features",
+                "pyo3/extension-module",
                 "--out",
                 str(out),
                 "-i",

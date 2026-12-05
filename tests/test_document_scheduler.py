@@ -10,24 +10,15 @@ from threading import Thread
 
 import pymupdf
 import pytest
+import tiktoken
 from app.services import translation_service as desktop
 from app.services.settings_service import ApiSettings
-from babeldoc import _rust_il
-from babeldoc.const import CACHE_FOLDER
 from pdf2zh_next.translator.model_budget import SINGLE_INPUT
 
 _BATCH_INPUT = "## Here is the input:\n\n"
 
 
-def test_document_queue_repairs_and_resumes_actual_pdf(tmp_path, monkeypatch):
-    if getattr(_rust_il, "ZHIYI_PAGE_BATCHING", 0) < 10:
-        pytest.skip("Requires the patched BabelDOC scheduler wheel")
-    if not (
-        CACHE_FOLDER / "models/doclayout_yolo_docstructbench_imgsz1024.onnx"
-    ).is_file():
-        pytest.skip("Requires the local BabelDOC layout model")
-
-    source = tmp_path / "scheduler.pdf"
+def _make_document(path, *, replace_last=False):
     with pymupdf.open() as pdf:
         for page in range(12):
             sheet = pdf.new_page()
@@ -35,8 +26,13 @@ def test_document_queue_repairs_and_resumes_actual_pdf(tmp_path, monkeypatch):
                 (66, 70), f"Section {page + 1}. Experimental Results", fontsize=17
             )
             for paragraph in range(3):
+                label = (
+                    "P11A9"
+                    if replace_last and (page, paragraph) == (11, 2)
+                    else f"P{page:02d}A{paragraph}"
+                )
                 text = (
-                    f"Study group P{page:02d}A{paragraph} reports the following observations. "
+                    f"Study group {label} reports the following observations. "
                     + "The experiment compares the predicted value with measurements "
                     "obtained from the controlled sample under different conditions. "
                     * 8
@@ -45,12 +41,20 @@ def test_document_queue_repairs_and_resumes_actual_pdf(tmp_path, monkeypatch):
                 assert (
                     sheet.insert_textbox((66, y, 534, y + 185), text, fontsize=11) >= 0
                 )
-        pdf.save(source)
+        pdf.save(path)
 
+
+@pytest.mark.usefixtures("native_pdf_assets")
+def test_document_queue_repairs_and_resumes_actual_pdf(tmp_path, monkeypatch):
+    source = tmp_path / "scheduler.pdf"
+    variant = tmp_path / "scheduler-variant.pdf"
+    _make_document(source)
+    _make_document(variant, replace_last=True)
     lock = Lock()
     starts = []
     completions = []
     names = Counter()
+    output_caps = {}
     removed = []
     batches_started = 0
     singles_started = 0
@@ -81,6 +85,7 @@ def test_document_queue_repairs_and_resumes_actual_pdf(tmp_path, monkeypatch):
                 sequence = batches_started if batch else singles_started
                 request = len(starts)
                 starts.append((request, kind, prompt, time.monotonic()))
+                output_caps[request] = body.get("max_completion_tokens")
                 cut = batch and sequence > 3 and len(items) >= 3 and not truncated
                 truncated |= cut
             status, headers = 200, {}
@@ -134,11 +139,11 @@ def test_document_queue_repairs_and_resumes_actual_pdf(tmp_path, monkeypatch):
         def log_message(self, _format, *_args):
             pass
 
-    async def run(api, name):
+    async def run(api, name, input_file=source):
         events = [
             event
             async for event in desktop.TranslationService().translate(
-                [source], tmp_path / name, api
+                [input_file], tmp_path / name, api
             )
         ]
         assert events[-1]["type"] == "finish", events[-1]
@@ -161,7 +166,11 @@ def test_document_queue_repairs_and_resumes_actual_pdf(tmp_path, monkeypatch):
         return events[-1]["stats"]["passes"][0]
 
     monkeypatch.setattr(desktop, "_checkpoint_path", lambda *_: tmp_path / "run.sqlite")
-    contexts = {"ignore_cache": True}
+    glossary = tmp_path / "terms.csv"
+    glossary.write_text(
+        "source,target\nexperiment,experimental trial\n", encoding="utf-8"
+    )
+    contexts = {"ignore_cache": True, "glossaries": str(glossary)}
     translation_settings = desktop.TranslationSettings
     monkeypatch.setattr(
         desktop,
@@ -177,6 +186,8 @@ def test_document_queue_repairs_and_resumes_actual_pdf(tmp_path, monkeypatch):
 
     monkeypatch.setattr(desktop.DocumentCheckpoint, "reconcile", inspect_report)
     monkeypatch.setenv("ZHIYI_MODEL_CONTEXT_TOKENS", "2300")
+    monkeypatch.setenv("ZHIYI_MODEL_MAX_OUTPUT_TOKENS", "1788")
+    monkeypatch.setenv("ZHIYI_MODEL_TOKENIZER", "o200k_base")
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -190,6 +201,23 @@ def test_document_queue_repairs_and_resumes_actual_pdf(tmp_path, monkeypatch):
         assert metrics["peak_in_flight"] > 4
         assert metrics["http_admission_wait_seconds"] == 0
         assert metrics["truncated_batches"] == 1
+        encoding = tiktoken.get_encoding("o200k_base")
+        widened = False
+        for request, kind, prompt, _ in starts:
+            if kind == "batch":
+                cap = output_caps[request]
+                items = json.loads(prompt.split(_BATCH_INPUT, 1)[1])
+                source_tokens = sum(
+                    len(encoding.encode_ordinary(item["input"])) for item in items
+                )
+                reserve = max(
+                    source_tokens + (source_tokens + 1) // 2 + 24 * len(items) + 64, 256
+                )
+                ceiling = min(1788, 2300 - len(encoding.encode_ordinary(prompt)) - 64)
+                initial = min(ceiling, reserve + reserve // 2)
+                assert initial <= cap <= ceiling
+                widened |= cap > initial
+        assert widened, "the native request path should widen output after truncation"
         rows = [
             item
             for groups in reports[0].values()
@@ -226,14 +254,32 @@ def test_document_queue_repairs_and_resumes_actual_pdf(tmp_path, monkeypatch):
         resumed = asyncio.run(run(api, "resumed"))
         assert resumed["dispatch_admissions"] == 0
         assert len(starts) == original_count
+
+        regrouped = asyncio.run(run(api, "regrouped", variant))
+        assert regrouped["dispatch_admissions"] == 1
+        [(_, _, new_prompt, _)] = starts[original_count:]
+        [new_item] = json.loads(new_prompt.split(_BATCH_INPUT, 1)[1])
+        assert "P11A9" in new_item["input"]
+
+        glossary.write_text(
+            "source,target\nexperiment,controlled trial\n", encoding="utf-8"
+        )
+        previous = len(starts)
+        changed_terms = asyncio.run(run(api, "changed-glossary"))
+        assert changed_terms["dispatch_admissions"] > 0
+        assert any(
+            "controlled trial" in prompt for _, _, prompt, _ in starts[previous:]
+        )
+
         contexts["custom_system_prompt"] = (
             "Translate the paper using a different editorial style."
         )
+        previous = len(starts)
         changed = asyncio.run(run(api, "changed-context"))
         assert changed["dispatch_admissions"] > 0
         assert any(
             contexts["custom_system_prompt"] in prompt
-            for _, _, prompt, _ in starts[original_count:]
+            for _, _, prompt, _ in starts[previous:]
         )
     finally:
         server.shutdown()

@@ -127,11 +127,53 @@ index b2cfb38..1697607 100644
      def regex_compile(self, pattern: str, flags: int = 0) -> int:
          key = (pattern, flags)
          with self._regex_lock:
+diff --git a/rust/Cargo.toml b/rust/Cargo.toml
+index fb2dd86..fdfb58e 100644
+--- a/rust/Cargo.toml
++++ b/rust/Cargo.toml
+@@ -10,7 +10,7 @@ debug = "line-tables-only"
+ [workspace.dependencies]
+ serde = { version = "1", features = ["derive", "rc"] }
+ serde_json = { version = "1.0.151", features = ["float_roundtrip"] }
+-pyo3 = { version = "0.29.2", features = ["extension-module", "abi3-py311"] }
++pyo3 = { version = "0.29.2", features = ["abi3-py311"] }
+ log = "=0.4.34"
+ 
+ [patch.crates-io]
 diff --git a/rust/pipeline_stages/src/translation/llm_only.rs b/rust/pipeline_stages/src/translation/llm_only.rs
-index d004de2..b9bca99 100644
+index d004de2..bf9d6c5 100644
 --- a/rust/pipeline_stages/src/translation/llm_only.rs
 +++ b/rust/pipeline_stages/src/translation/llm_only.rs
-@@ -99,6 +99,8 @@ pub struct ParagraphFacts {
+@@ -27,6 +27,7 @@ pub fn render_batch_prompt(
+     title: Option<(&str, &str)>,
+     local_title: Option<(&str, &str)>,
+     glossaries: &[super::glossary::Glossary],
++    section_titles: &[&str],
+ ) -> String {
+     let mut contextual_lines = Vec::new();
+     if let Some((_, text)) = title {
+@@ -40,6 +41,20 @@ pub fn render_batch_prompt(
+             ));
+         }
+     }
++    if !section_titles.is_empty() {
++        let sections = V::Object(
++            section_titles
++                .iter()
++                .enumerate()
++                .map(|(id, title)| (id.to_string(), V::String((*title).to_owned())))
++                .collect(),
++        );
++        contextual_lines.push(format!(
++            "Use each paragraph's section_id to look up its local section title below. \
++             Apply that title only to that paragraph. Do not include section_id in the output.\n{}",
++            json_dumps(&sections)
++        ));
++    }
+     let contextual_hints_block = if contextual_lines.is_empty() {
+         String::new()
+     } else {
+@@ -99,6 +114,8 @@ pub struct ParagraphFacts {
      pub placeholder_only: bool,
      pub invisible_metadata: bool,
      pub box_y2: Option<f64>,
@@ -140,7 +182,7 @@ index d004de2..b9bca99 100644
      pub title: bool,
  }
  
-@@ -135,7 +137,7 @@ pub fn paragraph_facts_from_ir(
+@@ -135,7 +152,7 @@ pub fn paragraph_facts_from_ir(
      paragraph: &StylesAndFormulasParagraph,
      formulas: &FormulaPool,
  ) -> ParagraphFacts {
@@ -149,7 +191,7 @@ index d004de2..b9bca99 100644
          ParagraphOrigin::DocumentText {
              debug_id,
              layout_role,
-@@ -145,8 +147,9 @@ pub fn paragraph_facts_from_ir(
+@@ -145,8 +162,9 @@ pub fn paragraph_facts_from_ir(
              Some(debug_id.0.clone()),
              Some(raw_layout_label.clone()),
              matches!(layout_role, ParagraphLayoutRole::Title),
@@ -160,7 +202,7 @@ index d004de2..b9bca99 100644
      };
      ParagraphFacts {
          debug_id,
-@@ -158,6 +161,8 @@ pub fn paragraph_facts_from_ir(
+@@ -158,6 +176,8 @@ pub fn paragraph_facts_from_ir(
          invisible_metadata: *paragraph.ocr_state()
              == babeldoc_ir::ParagraphOcrState::InvisibleMetadataSkip,
          box_y2: paragraph.bounding_box().map(|b| b.y2),
@@ -169,7 +211,7 @@ index d004de2..b9bca99 100644
          title,
      }
  }
-@@ -330,6 +335,315 @@ pub fn plan_batches(pages: &[Vec<ParagraphFacts>], min_text_length: usize) -> Ve
+@@ -330,9 +350,337 @@ pub fn plan_batches(pages: &[Vec<ParagraphFacts>], min_text_length: usize) -> Ve
      batches
  }
  
@@ -482,10 +524,76 @@ index d004de2..b9bca99 100644
 +    }
 +}
 +
++pub fn section_refs<'a>(
++    titles: impl Iterator<Item = Option<&'a str>>,
++) -> (Vec<Option<usize>>, Vec<&'a str>) {
++    let mut ids = std::collections::HashMap::new();
++    let mut sections = Vec::new();
++    let references = titles
++        .map(|title| {
++            title.map(|title| {
++                *ids.entry(title).or_insert_with(|| {
++                    sections.push(title);
++                    sections.len() - 1
++                })
++            })
++        })
++        .collect();
++    (references, sections)
++}
++
  pub fn batch_json(
      values: &[(String, Option<String>, Option<String>)],
      formula_hints: bool,
-@@ -417,7 +731,7 @@ impl DocumentTracking {
++    section_ids: &[Option<usize>],
+ ) -> String {
+     let items = values
+         .iter()
+@@ -349,12 +697,43 @@ pub fn batch_json(
+             if formula_hints && let Some(hint) = hint {
+                 fields.push(("formula_placeholders_hint".into(), V::String(hint.clone())));
+             }
++            if let Some(Some(section_id)) = section_ids.get(id) {
++                fields.push(("section_id".into(), V::Integer(section_id.to_string())));
++            }
+             V::Object(fields)
+         })
+         .collect();
+     json_dumps(&V::Array(items))
+ }
+ 
++#[cfg(test)]
++#[test]
++fn mixed_sections_have_per_item_titles_in_the_request() {
++    let (ids, titles) = section_refs(
++        [
++            Some("Section A"),
++            Some("Section B"),
++            Some("Section A"),
++            None,
++        ]
++        .into_iter(),
++    );
++    let items = (0..4)
++        .map(|index| (format!("Paragraph {index}"), None, None))
++        .collect::<Vec<_>>();
++    let json = batch_json(&items, false, &ids);
++    let prompt = render_batch_prompt("Translate", "zh", &json, "", None, None, &[], &titles);
++    let (_, payload) = prompt.split_once("## Here is the input:\n\n").unwrap();
++    let payload: serde_json::Value = serde_json::from_str(payload).unwrap();
++    for (index, section) in [Some(0), Some(1), Some(0), None].into_iter().enumerate() {
++        assert_eq!(payload[index]["id"].as_u64(), Some(index as u64));
++        assert_eq!(payload[index]["section_id"].as_u64(), section);
++    }
++    assert!(prompt.contains("\"0\": \"Section A\""));
++    assert!(prompt.contains("\"1\": \"Section B\""));
++    assert_eq!(prompt.matches("Section A").count(), 1);
++}
++
+ #[derive(Clone, Debug, PartialEq)]
+ pub struct InterpretedItem {
+     pub id: usize,
+@@ -417,7 +796,7 @@ impl DocumentTracking {
                      let (Some(input), Some(pdf_unicode)) = (&item.input, &item.pdf_unicode) else {
                          return None;
                      };
@@ -494,7 +602,7 @@ index d004de2..b9bca99 100644
                          ("input".into(), V::String(input.clone())),
                          (
                              "output".into(),
-@@ -462,7 +776,11 @@ impl DocumentTracking {
+@@ -462,7 +841,11 @@ impl DocumentTracking {
                              "removed_hallucinated_placeholders".into(),
                              pairs_to_object(&item.removed_hallucinated_placeholders),
                          ),
@@ -507,7 +615,7 @@ index d004de2..b9bca99 100644
                  })
                  .collect();
              V::Object(vec![("paragraph".into(), V::Array(paragraphs))])
-@@ -854,4 +1172,3 @@ fn collapse_punctuation(value: &str) -> String {
+@@ -854,4 +1237,3 @@ fn collapse_punctuation(value: &str) -> String {
      }
      out
  }
@@ -633,7 +741,7 @@ index 5e05027..dd1dc10 100644
  async-trait = "=0.1.92"
  zstd = { version = "=0.13.3", optional = true }
 diff --git a/rust/py_bridge/src/callbacks/mod.rs b/rust/py_bridge/src/callbacks/mod.rs
-index 4eedfbb..1dad1ec 100644
+index 4eedfbb..76482c7 100644
 --- a/rust/py_bridge/src/callbacks/mod.rs
 +++ b/rust/py_bridge/src/callbacks/mod.rs
 @@ -10,7 +10,7 @@ pub use progress::{ProgressError, ProgressRun, PythonProgress, progress_threads_
@@ -670,13 +778,14 @@ index 4eedfbb..1dad1ec 100644
              Err(Python::attach(|py| {
                  match py
                      .import("asyncio")
-@@ -76,6 +80,14 @@ impl CancelFlag {
+@@ -76,12 +80,64 @@ impl CancelFlag {
          self.times.lock().unwrap_or_else(|e| e.into_inner()).1
      }
  }
 +impl CancelFlag {
 +    pub(crate) async fn wait_cancelled(&self) {
-+        let wake = self.wake.notified();
++        let mut wake = std::pin::pin!(self.wake.notified());
++        wake.as_mut().enable();
 +        if !self.is_cancelled() {
 +            wake.await;
 +        }
@@ -685,7 +794,56 @@ index 4eedfbb..1dad1ec 100644
  impl Cancellation for CancelFlag {
      fn is_cancelled(&self) -> bool {
          self.cancelled.load(Ordering::Acquire)
-@@ -260,6 +272,7 @@ pub fn run<T: Send>(
+     }
+ }
+ 
++#[cfg(test)]
++#[test]
++fn cancellation_is_observed_before_and_during_wait_registration() {
++    use std::future::Future;
++    use std::task::{Context, Waker};
++    use std::time::Duration;
++
++    let runtime = tokio::runtime::Builder::new_current_thread()
++        .enable_time()
++        .build()
++        .unwrap();
++    let flag = CancelFlag::default();
++    let mut notification = std::pin::pin!(flag.wake.notified());
++    assert!(!flag.is_cancelled());
++    let trigger = flag.clone();
++    std::thread::spawn(move || trigger.cancel()).join().unwrap();
++    notification.as_mut().enable();
++    runtime.block_on(async {
++        tokio::time::timeout(Duration::from_secs(1), notification)
++            .await
++            .unwrap();
++        tokio::time::timeout(Duration::from_secs(1), flag.wait_cancelled())
++            .await
++            .unwrap();
++    });
++
++    let flag = CancelFlag::default();
++    let mut waiting = std::pin::pin!(flag.wait_cancelled());
++    assert!(
++        waiting
++            .as_mut()
++            .poll(&mut Context::from_waker(Waker::noop()))
++            .is_pending()
++    );
++    let trigger = flag.clone();
++    std::thread::spawn(move || trigger.cancel()).join().unwrap();
++    runtime.block_on(async {
++        tokio::time::timeout(Duration::from_secs(1), waiting)
++            .await
++            .unwrap();
++    });
++}
++
+ pub struct Request {
+     pub stage: String,
+     pub job: String,
+@@ -260,6 +316,7 @@ pub fn run<T: Send>(
              let mut progress = ProgressRun::new()?;
              let result = tokio::runtime::Builder::new_multi_thread()
                  .worker_threads(workers.max(1))
@@ -694,14 +852,14 @@ index 4eedfbb..1dad1ec 100644
                  .map_err(|e| BridgeError::new_err(e.to_string()))
                  .and_then(|runtime| call(&runtime, &progress));
 diff --git a/rust/py_bridge/src/lib.rs b/rust/py_bridge/src/lib.rs
-index 8980450..0bb108c 100644
+index 8980450..bf9f796 100644
 --- a/rust/py_bridge/src/lib.rs
 +++ b/rust/py_bridge/src/lib.rs
 @@ -22,6 +22,7 @@ pub mod writer;
  
  #[pymodule]
  fn _rust_il(module: &Bound<'_, PyModule>) -> PyResult<()> {
-+    module.add("ZHIYI_PAGE_BATCHING", 10)?;
++    module.add("ZHIYI_PAGE_BATCHING", 11)?;
      module.add(
          "ParserResourceLimitError",
          module
@@ -849,7 +1007,7 @@ index a9b948e..d6a80e4 100644
  }
  
 diff --git a/rust/py_bridge/src/translation/llm_only.rs b/rust/py_bridge/src/translation/llm_only.rs
-index 822cc61..5129bb5 100644
+index 822cc61..cda103f 100644
 --- a/rust/py_bridge/src/translation/llm_only.rs
 +++ b/rust/py_bridge/src/translation/llm_only.rs
 @@ -1,10 +1,11 @@
@@ -1269,37 +1427,44 @@ index 822cc61..5129bb5 100644
                  continue;
              }
              let label = job.layout_label.clone();
-@@ -430,6 +571,7 @@ pub fn process(
+@@ -430,16 +571,28 @@ pub fn process(
                  .flatten();
              inputs.push(input.text.clone());
              json_items.push((input.text.clone(), label, hint));
 +            selected.push(job);
          }
-         let serialized = stage::batch_json(&json_items, formula_hints);
+-        let serialized = stage::batch_json(&json_items, formula_hints);
++        let (section_ids, section_titles) = if planner_version >= 4 {
++            stage::section_refs(
++                selected
++                    .iter()
++                    .map(|job| job.local_title.as_ref().map(|(_, title)| title.as_str())),
++            )
++        } else {
++            (Vec::new(), Vec::new())
++        };
++        let serialized = stage::batch_json(&json_items, formula_hints, &section_ids);
          let matching_text = json_items
-@@ -437,12 +579,18 @@ pub fn process(
+             .iter()
              .map(|(input, _, _)| input.as_str())
              .collect::<Vec<_>>()
              .join("\n");
 -        let first = work_jobs.first();
 -        let last = work_jobs.last();
+-        let (title_value, local_title_value) = if batch.kind == stage::GroupKind::Page {
 +        let first = selected.first();
 +        let last = selected.last();
-+        let shared_section = planner_version < 4
-+            || selected.windows(2).all(|pair| {
-+                pair[0].local_title.as_ref().map(|(id, _)| id)
-+                    == pair[1].local_title.as_ref().map(|(id, _)| id)
-+            });
-         let (title_value, local_title_value) = if batch.kind == stage::GroupKind::Page {
++        let (title_value, local_title_value) = if planner_version >= 4 {
++            (cross_title.as_ref(), None)
++        } else if batch.kind == stage::GroupKind::Page {
              (
                  first.and_then(|job| job.title.as_ref()),
--                last.and_then(|job| job.local_title.as_ref()),
-+                last.filter(|_| shared_section)
-+                    .and_then(|job| job.local_title.as_ref()),
-             )
-         } else {
-             (cross_title.as_ref(), cross_recent.as_ref())
-@@ -460,134 +608,278 @@ pub fn process(
+                 last.and_then(|job| job.local_title.as_ref()),
+@@ -457,137 +610,277 @@ pub fn process(
+             title,
+             local_title,
+             &glossaries,
++            &section_titles,
          );
          let title_context = title_value.cloned();
          let local_title_context = local_title_value.cloned();
@@ -1466,17 +1631,6 @@ index 822cc61..5129bb5 100644
 -        schedule.push(ScheduledWork::Checkpoint); // process_page entry
 -        schedule.extend(
 -            works
--                .iter()
--                .filter(|work| {
--                    work.batch.kind == stage::GroupKind::Page
--                        && work
--                            .batch
--                            .paragraphs
--                            .first()
--                            .is_some_and(|id| id.page == page)
--                })
--                .cloned()
--                .map(ScheduledWork::Batch),
 +    let tracking_path = config
 +        .call_method1("get_working_file_path", ("translate_tracking.json",))?
 +        .str()?
@@ -1503,50 +1657,21 @@ index 822cc61..5129bb5 100644
 +        })
 +        .collect();
 +    let glossary_scope = Sha256::digest(serde_json::to_vec(&glossary_entries).map_err(py_error)?);
++    let mut shared_scope = Sha256::new();
++    shared_scope.update(glossary_scope);
++    shared_scope.update(
++        serde_json::to_vec(&(
++            "paragraph-v3",
++            &engine_scope,
++            planner_version >= 4,
++            &roles,
++            &lang,
++            formula_hints,
++        ))
++        .map_err(py_error)?,
++    );
 +    let mut keys = HashMap::new();
 +    for work in &works {
-+        // Sign the original work and all of its fallback contexts. Runtime splits
-+        // use subsets of this work, so successful paragraphs can resume across splits.
-+        let mut context = Sha256::new();
-+        context.update(glossary_scope);
-+        context.update(
-+            serde_json::to_vec(&(
-+                "paragraph-v2",
-+                &engine_scope,
-+                planner_version,
-+                formula_hints,
-+                &work.prompt,
-+            ))
-+            .map_err(py_error)?,
-         );
-+        for job in &work.jobs {
-+            // Inputs contain the formula source text and the rich-text token mapping.
-+            // Render the title hints without retaining the parser's random debug IDs.
-+            let title_hint = ordinary_stage::context_block(
-+                job.title
-+                    .as_ref()
-+                    .map(|(id, text)| (id.as_str(), text.as_str())),
-+                job.local_title
-+                    .as_ref()
-+                    .map(|(id, text)| (id.as_str(), text.as_str())),
-+                None,
-+            );
-+            context.update(format!(
-+                "{:?}\n",
-+                (
-+                    title_hint,
-+                    &job.layout_label,
-+                    job.vertical,
-+                    &job.input,
-+                    &job.fallback_input,
-+                )
-+            ));
-+        }
-+        let signature: String = context
-+            .finalize()
-+            .iter()
-+            .map(|byte| format!("{byte:02x}"))
-+            .collect();
 +        for (index, job) in work.jobs.iter().enumerate() {
 +            let id = ParagraphId {
 +                page: job.page,
@@ -1562,6 +1687,41 @@ index 822cc61..5129bb5 100644
 +            slot.original_placeholders = input.original_tokens.clone();
 +            let page = document.pages()[id.page].page_number().0;
 +            let paragraph_id = format!("{page}/{}", id.index);
++            // Fingerprint the titles actually used and this paragraph's formula and
++            // rich-text inputs. Parser debug IDs and neighboring inputs are ephemeral.
++            let local = if planner_version >= 4 {
++                &job.local_title
++            } else {
++                &work.local_title_context
++            };
++            let mut context = shared_scope.clone();
++            context.update(format!(
++                "{:?}",
++                (
++                    work.title_context.as_ref().map(|(_, text)| text),
++                    local.as_ref().map(|(_, text)| text),
++                    &job.layout_label,
++                    job.vertical,
++                    &job.input,
++                    &job.fallback_input,
++                )
++            ));
++            let signature: String = context
++                .finalize()
+                 .iter()
+-                .filter(|work| {
+-                    work.batch.kind == stage::GroupKind::Page
+-                        && work
+-                            .batch
+-                            .paragraphs
+-                            .first()
+-                            .is_some_and(|id| id.page == page)
+-                })
+-                .cloned()
+-                .map(ScheduledWork::Batch),
+-        );
++                .map(|byte| format!("{byte:02x}"))
++                .collect();
 +            keys.insert(id, format!("{signature}/{paragraph_id}"));
 +            slot.paragraph_id = Some(paragraph_id);
 +        }
@@ -1682,7 +1842,7 @@ index 822cc61..5129bb5 100644
              let progress = progress_run
                  .start(
                      monitor,
-@@ -596,461 +888,802 @@ pub fn process(
+@@ -596,461 +889,808 @@ pub fn process(
                      Duration::from_millis(30),
                  )
                  .map_err(ProgressError::into_python)?;
@@ -1745,12 +1905,7 @@ index 822cc61..5129bb5 100644
 +                        &job.input
 +                    }) else {
 +                        return Ok(false);
-                     };
--                    if work.inputs.is_empty() {
--                        if work.skipped_count > 0 {
--                            progress
--                                .report(work.skipped_count as u64, None)
--                                .map_err(|e| e.into_python())?;
++                    };
 +                    let slot = tracking_slot(tracking, tracker_positions[&id]);
 +                    if fallback {
 +                        slot.input = Some(input.text.clone());
@@ -1816,7 +1971,12 @@ index 822cc61..5129bb5 100644
 +                    let job = &by_id[&(id.page, id.index)];
 +                    let Some(input) = job.fallback_input.clone() else {
 +                        return Ok(Some("No safe single-paragraph input".into()));
-+                    };
+                     };
+-                    if work.inputs.is_empty() {
+-                        if work.skipped_count > 0 {
+-                            progress
+-                                .report(work.skipped_count as u64, None)
+-                                .map_err(|e| e.into_python())?;
 +                    let hint = formula_hints
 +                        .then(|| ordinary::formula_hint(&input))
 +                        .flatten();
@@ -1824,7 +1984,7 @@ index 822cc61..5129bb5 100644
 +                        work.title_context
 +                            .as_ref()
 +                            .map(|(id, text)| (id.as_str(), text.as_str())),
-+                        work.local_title_context
++                        (if planner_version >= 4 { &job.local_title } else { &work.local_title_context })
 +                            .as_ref()
 +                            .map(|(id, text)| (id.as_str(), text.as_str())),
 +                        hint.as_deref(),
@@ -2206,13 +2366,19 @@ index 822cc61..5129bb5 100644
 -                            progress.report(1, None).map_err(|e| e.into_python())?;
 -                            continue;
 +                        let batch = matches!(task.payload, Payload::Batch(_));
-+                        let (permit, cost) = if let Some((gate, engine)) = &controller {
++                        let (permit, cost, output) = if let Some((gate, engine)) = &controller {
 +                            let result = Python::attach(|py| -> PyResult<_> {
++                                let output = match &task.payload {
++                                    Payload::Batch(Work { output_budget: Some(budget), .. }) => {
++                                        Some(gate.bind(py).call_method1("batch_output_limit", *budget)?.extract::<usize>()?)
++                                    }
++                                    _ => task.output,
++                                };
 +                                let cost: usize = engine
 +                                    .bind(py)
 +                                    .call_method1(
 +                                        "document_request_tokens",
-+                                        (&task.prompt, task.output),
++                                        (&task.prompt, output),
 +                                    )?
 +                                    .extract()?;
 +                                let (permit, delay): (Option<Py<PyAny>>, f64) = gate
@@ -2222,9 +2388,9 @@ index 822cc61..5129bb5 100644
 +                                        (cost, task.queued_at.elapsed().as_secs_f64()),
 +                                    )?
 +                                    .extract()?;
-+                                Ok((permit, cost, delay))
++                                Ok((permit, cost, delay, output))
 +                            });
-+                            let (permit, cost, delay) = match result {
++                            let (permit, cost, delay, output) = match result {
 +                                Ok(value) => value,
 +                                Err(error)
 +                                    if Python::attach(|py| {
@@ -2261,9 +2427,9 @@ index 822cc61..5129bb5 100644
 +                                queue.push_back(task);
 +                                continue;
 +                            };
-+                            (Some(permit), cost)
++                            (Some(permit), cost, output)
 +                        } else {
-+                            (None, 0)
++                            (None, 0, task.output)
                          };
 -                        if input.text.chars().count() < min_length {
 -                            let slot = match work.batch.kind {
@@ -2280,7 +2446,7 @@ index 822cc61..5129bb5 100644
 +                                        (
 +                                            &task.prompt,
 +                                            task.tokens,
-+                                            task.output,
++                                            output,
 +                                            batch,
 +                                            permit.clone_ref(py),
 +                                            cost,
@@ -2538,7 +2704,7 @@ index 822cc61..5129bb5 100644
 +                                }
                              }
 -                            slot.llm_translate_trackers.push(llm_tracker);
-                         }
+-                        }
 -                        let matching_outputs = item_outputs
 -                            .iter()
 -                            .filter(|(index, _)| *index == pos)
@@ -2556,7 +2722,7 @@ index 822cc61..5129bb5 100644
 -                                tracker_index,
 -                            });
 -                            progress.report(1, None).map_err(|e| e.into_python())?;
--                        }
+                         }
 -                        let fallback_times = fallback_indices
 -                            .iter()
 -                            .filter(|index| **index == pos)
@@ -2901,7 +3067,7 @@ index 822cc61..5129bb5 100644
      }
  
      let sf_pages = std::mem::take(document.pages_mut());
-@@ -1063,7 +1696,7 @@ pub fn process(
+@@ -1063,7 +1703,7 @@ pub fn process(
              let key = (page_idx, para_idx);
              if let Some(applied) = applied_by_id.remove(&key) {
                  out_paragraphs.push(materialize_applied_paragraph(src_para, applied));
@@ -2910,7 +3076,7 @@ index 822cc61..5129bb5 100644
                  let outcome = build_passthrough_outcome(
                      src_para.content(),
                      PassthroughReason::Failed {
-@@ -1179,13 +1812,109 @@ pub fn process(
+@@ -1179,13 +1819,109 @@ pub fn process(
          std::fs::write(&tracking_path, result_tracking.to_json()).map_err(py_error)?;
      }
      let tr_doc = document.into_translation(tr_pages);
