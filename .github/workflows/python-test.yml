@@ -25,12 +25,12 @@ jobs:
           - ubuntu-latest
           - ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Check out pinned BabelDOC source
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           repository: funstory-ai/BabelDOC
           ref: 082cfd5b71eb6372a303dc692102314b7d9f5d43
