@@ -87,9 +87,15 @@ def _paragraph_diagnostics(report_path: Path) -> dict:
                 result["fallback_paragraphs"] += int(
                     bool(last.get("fallback_to_translate"))
                 )
-                errors = [str(attempt.get("error_message", "")).lower() for attempt in attempts]
+                errors = [
+                    str(attempt.get("error_message", "")).lower()
+                    for attempt in attempts
+                ]
                 result["quality_rejections"] += int(
-                    any(any(marker in error for marker in quality_markers) for error in errors)
+                    any(
+                        any(marker in error for marker in quality_markers)
+                        for error in errors
+                    )
                 )
                 output = item.get("output")
                 result["placeholder_failures"] += int(
