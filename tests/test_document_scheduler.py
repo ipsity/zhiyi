@@ -20,7 +20,7 @@ _BATCH_INPUT = "## Here is the input:\n\n"
 
 
 def test_document_queue_repairs_and_resumes_actual_pdf(tmp_path, monkeypatch):
-    if getattr(_rust_il, "ZHIYI_PAGE_BATCHING", 0) < 9:
+    if getattr(_rust_il, "ZHIYI_PAGE_BATCHING", 0) < 10:
         pytest.skip("Requires the patched BabelDOC scheduler wheel")
     if not (
         CACHE_FOLDER / "models/doclayout_yolo_docstructbench_imgsz1024.onnx"
@@ -54,6 +54,7 @@ def test_document_queue_repairs_and_resumes_actual_pdf(tmp_path, monkeypatch):
     removed = []
     batches_started = 0
     singles_started = 0
+    truncated = False
 
     def translated(text):
         labels = re.findall(r"P\d{2}A\d|\{v\d+\}|<style[^>]*>|</style>", text)
@@ -65,7 +66,7 @@ def test_document_queue_repairs_and_resumes_actual_pdf(tmp_path, monkeypatch):
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
-            nonlocal batches_started, singles_started
+            nonlocal batches_started, singles_started, truncated
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             prompt = body["messages"][-1]["content"]
             batch = _BATCH_INPUT in prompt
@@ -80,6 +81,8 @@ def test_document_queue_repairs_and_resumes_actual_pdf(tmp_path, monkeypatch):
                 sequence = batches_started if batch else singles_started
                 request = len(starts)
                 starts.append((request, kind, prompt, time.monotonic()))
+                cut = batch and sequence > 3 and len(items) >= 3 and not truncated
+                truncated |= cut
             status, headers = 200, {}
             if batch and sequence in (1, 2):
                 status = 429 if sequence == 1 else 503
@@ -94,6 +97,8 @@ def test_document_queue_repairs_and_resumes_actual_pdf(tmp_path, monkeypatch):
                         with lock:
                             removed.append(items[0]["input"])
                         items = items[1:]
+                    if cut:
+                        items = items[:-2]
                     text = json.dumps(
                         [
                             {"id": item["id"], "output": translated(item["input"])}
@@ -108,7 +113,12 @@ def test_document_queue_repairs_and_resumes_actual_pdf(tmp_path, monkeypatch):
                     for item in items:
                         names[item["input"]] += 1
                 result = {
-                    "choices": [{"finish_reason": "stop", "message": {"content": text}}]
+                    "choices": [
+                        {
+                            "finish_reason": "length" if cut else "stop",
+                            "message": {"content": text},
+                        }
+                    ]
                 }
             data = json.dumps(result).encode()
             with lock:
@@ -150,13 +160,22 @@ def test_document_queue_repairs_and_resumes_actual_pdf(tmp_path, monkeypatch):
                 assert "译文" in "".join(page.get_text() for page in output)
         return events[-1]["stats"]["passes"][0]
 
-    monkeypatch.setattr(desktop, "DEFAULT_CONFIG_DIR", tmp_path / "checkpoint")
+    monkeypatch.setattr(desktop, "_checkpoint_path", lambda *_: tmp_path / "run.sqlite")
+    contexts = {"ignore_cache": True}
     translation_settings = desktop.TranslationSettings
     monkeypatch.setattr(
         desktop,
         "TranslationSettings",
-        lambda **kw: translation_settings(**kw, ignore_cache=True),
+        lambda **kw: translation_settings(**kw, **contexts),
     )
+    reports = []
+    reconcile = desktop.DocumentCheckpoint.reconcile
+
+    def inspect_report(checkpoint, path, **options):
+        reports.append(json.loads(path.read_text(encoding="utf-8")))
+        return reconcile(checkpoint, path, **options)
+
+    monkeypatch.setattr(desktop.DocumentCheckpoint, "reconcile", inspect_report)
     monkeypatch.setenv("ZHIYI_MODEL_CONTEXT_TOKENS", "2300")
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = Thread(target=server.serve_forever, daemon=True)
@@ -170,6 +189,21 @@ def test_document_queue_repairs_and_resumes_actual_pdf(tmp_path, monkeypatch):
         assert metrics["retries"] == 3
         assert metrics["peak_in_flight"] > 4
         assert metrics["http_admission_wait_seconds"] == 0
+        assert metrics["truncated_batches"] == 1
+        rows = [
+            item
+            for groups in reports[0].values()
+            for group in groups
+            for item in group["paragraph"]
+            if item.get("paragraph_id")
+        ]
+        assert len({item["paragraph_id"] for item in rows}) == len(rows)
+        assert any(
+            attempt.get("request_item_id", item["multi_paragraph_index"])
+            != item["multi_paragraph_index"]
+            for item in rows
+            for attempt in item["llm_translate_trackers"]
+        )
         repaired = [prompt for _, kind, prompt, _ in starts if kind == "single"]
         assert len(removed) == 1 and len(repaired) == 2
         assert all(removed[0].split()[2] in prompt for prompt in repaired)
@@ -192,6 +226,15 @@ def test_document_queue_repairs_and_resumes_actual_pdf(tmp_path, monkeypatch):
         resumed = asyncio.run(run(api, "resumed"))
         assert resumed["dispatch_admissions"] == 0
         assert len(starts) == original_count
+        contexts["custom_system_prompt"] = (
+            "Translate the paper using a different editorial style."
+        )
+        changed = asyncio.run(run(api, "changed-context"))
+        assert changed["dispatch_admissions"] > 0
+        assert any(
+            contexts["custom_system_prompt"] in prompt
+            for _, _, prompt, _ in starts[original_count:]
+        )
     finally:
         server.shutdown()
         server.server_close()

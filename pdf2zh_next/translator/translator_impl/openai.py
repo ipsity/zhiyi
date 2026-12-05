@@ -295,6 +295,17 @@ class OpenAITranslator(BaseTranslator):
         )
         if self.enable_json_mode:
             self.add_cache_impact_parameters("enable_json_mode", self.enable_json_mode)
+        self.document_cache_scope = DocumentCheckpoint.key(
+            json.dumps(
+                [
+                    str(self.client.base_url),
+                    self.model,
+                    self.options,
+                    self.enable_json_mode,
+                ],
+                sort_keys=True,
+            )
+        )
 
     def _record_usage(self, response) -> None:
         try:
@@ -521,7 +532,7 @@ class OpenAITranslator(BaseTranslator):
         saved = self.checkpoint.read_batch(prompt) if self.checkpoint else None
         reply = saved[0] if saved else None
         if saved is None and not self.ignore_cache:
-            reply = self.cache.get(prompt)
+            reply = self.cache.get(f"document-v2:{self.document_cache_scope}\n{prompt}")
         if batch and reply is not None:
             reply = batch_reply(prompt, reply)
         return rows, reply
@@ -532,7 +543,7 @@ class OpenAITranslator(BaseTranslator):
 
     def document_cache_reply(self, prompt, reply):
         if not self.ignore_cache and reply.strip():
-            self.cache.set(prompt, reply)
+            self.cache.set(f"document-v2:{self.document_cache_scope}\n{prompt}", reply)
 
     def document_request(self, prompt, source_tokens, output, batch, permit, cost):
         """Perform one HTTP attempt. Return retry and completeness signals to Rust."""
@@ -590,23 +601,23 @@ class OpenAITranslator(BaseTranslator):
                         self._output_option = (
                             "max_tokens" if option == "max_completion_tokens" else None
                         )
-                    return "retry", "", 0.0, False, 0, False
+                    return "option", "", None, False, 0, False
                 if "response_format" in options and rejected_option(
                     error, "response_format"
                 ):
                     self.enable_json_mode = False
-                    return "retry", "", 0.0, False, 0, False
+                    return "option", "", None, False, 0, False
                 if str(error.code or "").lower() in {
                     "context_length_exceeded",
                     "context_window_exceeded",
                 }:
-                    return "split", "", None, False, 0, False
+                    return "context", "", None, False, 0, False
             if _is_retryable(error):
                 retry_after = _retry_after(headers) if headers is not None else None
                 return (
-                    "retry",
+                    "throttle" if status == 429 else "transient",
                     "",
-                    0.0 if status == 429 else retry_after,
+                    retry_after,
                     False,
                     0,
                     False,

@@ -726,7 +726,7 @@ def create_babeldoc_config(settings: SettingsModel, file: Path) -> BabelDOCConfi
         checkpoint = getattr(translator, "checkpoint", None)
         marker = getattr(_rust_il, "ZHIYI_PAGE_BATCHING", 0)
         if checkpoint is not None:
-            if marker < 9:
+            if marker < 10:
                 raise RuntimeError("此翻译任务需要支持统一调度的知译 BabelDOC 引擎。")
             policy = checkpoint.batch_policy(translator.model_budget.batch_policy())
             babeldoc_config._zhiyi_batch_limits = policy["limits"]

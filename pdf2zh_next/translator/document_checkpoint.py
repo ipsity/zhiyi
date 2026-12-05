@@ -259,8 +259,8 @@ class DocumentCheckpoint:
                 for group_index, group in enumerate(report[kind]):
                     for item in group["paragraph"]:
                         index = item["multi_paragraph_index"]
-                        # The engine assigns an index only to selected inputs.
-                        if index is None:
+                        paragraph_id = item.get("paragraph_id")
+                        if paragraph_id is None and index is None:
                             continue
                         total += 1
                         attempts = item["llm_translate_trackers"]
@@ -271,14 +271,23 @@ class DocumentCheckpoint:
                             and last["placeholder_full_match"]
                         ):
                             continue
-                        paragraph_id = (
+                        paragraph_id = paragraph_id or (
                             f"{kind}/{group_index}/{item['multi_paragraph_id']}/{index}"
                         )
                         pending.append(paragraph_id)
                         db.execute("INSERT INTO pending VALUES (?)", (paragraph_id,))
                         if not attempts or not invalidate_replies:
                             continue
-                        batch_key = self.key(attempts[0]["input"])
+                        batch = next(
+                            (
+                                attempt
+                                for attempt in reversed(attempts)
+                                if "request_item_id" in attempt
+                            ),
+                            attempts[0],
+                        )
+                        batch_key = self.key(batch["input"])
+                        request_item_id = batch.get("request_item_id", index)
                         # Reject only this item on replay. Native fallback will
                         # receive it with the original layout and formula context.
                         saved = db.execute(
@@ -287,13 +296,16 @@ class DocumentCheckpoint:
                         if saved and saved[0]:
                             rows = json.loads(saved[0])
                             for row in rows:
-                                if row["id"] == index:
+                                if row["id"] == request_item_id:
                                     row["output"] = None
                             db.execute(
                                 "UPDATE replies SET value=? WHERE key=?",
                                 (json.dumps(rows), batch_key),
                             )
-                        if len(attempts) > 1:
+                        if (
+                            last["input"] != batch["input"]
+                            and "request_item_id" not in last
+                        ):
                             db.execute(
                                 "INSERT OR REPLACE INTO replies VALUES (?,NULL)",
                                 (self.key(last["input"]),),

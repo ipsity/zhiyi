@@ -209,3 +209,49 @@ def test_repair_reuses_the_successful_sibling(tmp_path):
     repeat_api.assert_not_called()
     assert [item["output"] for item in json.loads(resumed)] == ["成功", None]
     assert fractions == [1]
+
+
+def test_reconcile_uses_stable_id_and_actual_request_item_after_regrouping(tmp_path):
+    checkpoint = DocumentCheckpoint(tmp_path / "run.sqlite")
+    prompt = batch(2)
+    checkpoint.translate(
+        prompt,
+        True,
+        lambda _: '[{"id":0,"output":"无效"},{"id":1,"output":"保留"}]',
+        lambda _: None,
+    )
+    report = tmp_path / "tracking.json"
+    report.write_text(
+        json.dumps(
+            {
+                "page": [
+                    {
+                        "paragraph": [
+                            {
+                                "paragraph_id": "8/14",
+                                "multi_paragraph_index": 1,
+                                "multi_paragraph_id": 9,
+                                "output": "无效",
+                                "llm_translate_trackers": [
+                                    {
+                                        "input": prompt,
+                                        "request_id": 12,
+                                        "request_item_id": 0,
+                                        "placeholder_full_match": False,
+                                    }
+                                ],
+                            }
+                        ]
+                    }
+                ],
+                "cross_page": [],
+                "cross_column": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert checkpoint.reconcile(report) == (1, ["8/14"])
+    assert [row["output"] for row in json.loads(checkpoint.read_batch(prompt)[0])] == [
+        None,
+        "保留",
+    ]

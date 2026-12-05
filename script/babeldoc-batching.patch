@@ -128,7 +128,7 @@ index b2cfb38..1697607 100644
          key = (pattern, flags)
          with self._regex_lock:
 diff --git a/rust/pipeline_stages/src/translation/llm_only.rs b/rust/pipeline_stages/src/translation/llm_only.rs
-index d004de2..85610ba 100644
+index d004de2..b9bca99 100644
 --- a/rust/pipeline_stages/src/translation/llm_only.rs
 +++ b/rust/pipeline_stages/src/translation/llm_only.rs
 @@ -99,6 +99,8 @@ pub struct ParagraphFacts {
@@ -485,9 +485,103 @@ index d004de2..85610ba 100644
  pub fn batch_json(
      values: &[(String, Option<String>, Option<String>)],
      formula_hints: bool,
-@@ -854,4 +1168,3 @@ fn collapse_punctuation(value: &str) -> String {
+@@ -417,7 +731,7 @@ impl DocumentTracking {
+                     let (Some(input), Some(pdf_unicode)) = (&item.input, &item.pdf_unicode) else {
+                         return None;
+                     };
+-                    Some(V::Object(vec![
++                    let mut fields = vec![
+                         ("input".into(), V::String(input.clone())),
+                         (
+                             "output".into(),
+@@ -462,7 +776,11 @@ impl DocumentTracking {
+                             "removed_hallucinated_placeholders".into(),
+                             pairs_to_object(&item.removed_hallucinated_placeholders),
+                         ),
+-                    ]))
++                    ];
++                    if let Some(id) = &item.paragraph_id {
++                        fields.push(("paragraph_id".into(), V::String(id.clone())));
++                    }
++                    Some(V::Object(fields))
+                 })
+                 .collect();
+             V::Object(vec![("paragraph".into(), V::Array(paragraphs))])
+@@ -854,4 +1172,3 @@ fn collapse_punctuation(value: &str) -> String {
      }
      out
+ }
+-
+diff --git a/rust/pipeline_stages/src/translation/ordinary.rs b/rust/pipeline_stages/src/translation/ordinary.rs
+index a3f2f22..43ffe04 100644
+--- a/rust/pipeline_stages/src/translation/ordinary.rs
++++ b/rust/pipeline_stages/src/translation/ordinary.rs
+@@ -10,10 +10,10 @@ use babeldoc_ir::{
+     AddDebugInformationIrDocument, AddDebugInformationParagraphContent, FormulaDisposition,
+     FormulaId, FormulaReport, ParagraphId, ParagraphOcrState, ParagraphOrigin,
+     ParagraphTranslationOutcome, ParagraphTypesettingOutcome, PassthroughReason, RenderScope,
+-    SkipTranslationReason, StyleId, StylesAndFormulasIrDocument,
+-    StylesAndFormulasParagraphContent, TranslationFailureKind, TranslationIrDocument,
+-    TranslationParagraph, TranslationParagraphContent, TranslationPath,
+-    TranslationStyledUnicodeText, TypesettingIrDocument, TypesettingParagraphContent,
++    SkipTranslationReason, StyleId, StylesAndFormulasIrDocument, StylesAndFormulasParagraphContent,
++    TranslationFailureKind, TranslationIrDocument, TranslationParagraph,
++    TranslationParagraphContent, TranslationPath, TranslationStyledUnicodeText,
++    TypesettingIrDocument, TypesettingParagraphContent,
+ };
+ 
+ use super::python_semantics::{PythonJsonValue, json_dumps};
+@@ -611,6 +611,7 @@ pub struct ParagraphTracking {
+     pub llm_translate_trackers: Vec<LlmTracking>,
+     pub multi_paragraph_id: Option<usize>,
+     pub multi_paragraph_index: Option<usize>,
++    pub paragraph_id: Option<String>,
+ }
+ 
+ #[derive(Clone, Debug, Default, PartialEq, Eq)]
+@@ -621,6 +622,8 @@ pub struct LlmTracking {
+     pub error_message: String,
+     pub placeholder_full_match: bool,
+     pub fallback_to_translate: bool,
++    pub request_id: Option<usize>,
++    pub request_item_id: Option<usize>,
+ }
+ 
+ #[derive(Clone, Debug, Default, PartialEq)]
+@@ -716,7 +719,7 @@ impl TranslationTracking {
+ 
+ impl LlmTracking {
+     pub(crate) fn to_json_value(&self) -> PythonJsonValue {
+-        PythonJsonValue::Object(vec![
++        let mut fields = vec![
+             ("input".into(), PythonJsonValue::String(self.input.clone())),
+             (
+                 "output".into(),
+@@ -735,7 +738,20 @@ impl LlmTracking {
+                 "fallback_to_translate".into(),
+                 PythonJsonValue::Bool(self.fallback_to_translate),
+             ),
+-        ])
++        ];
++        if let Some(id) = self.request_id {
++            fields.push((
++                "request_id".into(),
++                PythonJsonValue::Integer(id.to_string()),
++            ));
++        }
++        if let Some(id) = self.request_item_id {
++            fields.push((
++                "request_item_id".into(),
++                PythonJsonValue::Integer(id.to_string()),
++            ));
++        }
++        PythonJsonValue::Object(fields)
+     }
+ }
+ 
+@@ -1295,4 +1311,3 @@ pub fn skip_translation_to_typesetting(
+         .collect();
+     doc.into_typesetting(pages)
  }
 -
 diff --git a/rust/pipeline_stages/src/translation/token_count.rs b/rust/pipeline_stages/src/translation/token_count.rs
@@ -539,10 +633,59 @@ index 5e05027..dd1dc10 100644
  async-trait = "=0.1.92"
  zstd = { version = "=0.13.3", optional = true }
 diff --git a/rust/py_bridge/src/callbacks/mod.rs b/rust/py_bridge/src/callbacks/mod.rs
-index 4eedfbb..39d04e5 100644
+index 4eedfbb..1dad1ec 100644
 --- a/rust/py_bridge/src/callbacks/mod.rs
 +++ b/rust/py_bridge/src/callbacks/mod.rs
-@@ -260,6 +260,7 @@ pub fn run<T: Send>(
+@@ -10,7 +10,7 @@ pub use progress::{ProgressError, ProgressRun, PythonProgress, progress_threads_
+ use pyo3::BoundObject;
+ use pyo3::prelude::*;
+ use pyo3::types::{PyDict, PyTuple};
+-use tokio::sync::oneshot;
++use tokio::sync::{Notify, oneshot};
+ 
+ pyo3::create_exception!(_rust_il, BridgeError, pyo3::exceptions::PyBaseException);
+ 
+@@ -34,6 +34,7 @@ impl CallbackError {
+ pub struct CancelFlag {
+     cancelled: Arc<AtomicBool>,
+     times: Arc<Mutex<(Option<Instant>, Option<f64>)>>,
++    wake: Arc<Notify>,
+ }
+ #[pymethods]
+ impl CancelFlag {
+@@ -47,6 +48,8 @@ impl CancelFlag {
+             times.0 = Some(Instant::now());
+         }
+         self.cancelled.store(true, Ordering::Release);
++        drop(times);
++        self.wake.notify_waiters();
+     }
+     pub fn is_cancelled(&self) -> bool {
+         self.cancelled.load(Ordering::Acquire)
+@@ -58,6 +61,7 @@ impl CancelFlag {
+             if times.1.is_none() {
+                 times.1 = times.0.map(|at| at.elapsed().as_secs_f64());
+             }
++            drop(times);
+             Err(Python::attach(|py| {
+                 match py
+                     .import("asyncio")
+@@ -76,6 +80,14 @@ impl CancelFlag {
+         self.times.lock().unwrap_or_else(|e| e.into_inner()).1
+     }
+ }
++impl CancelFlag {
++    pub(crate) async fn wait_cancelled(&self) {
++        let wake = self.wake.notified();
++        if !self.is_cancelled() {
++            wake.await;
++        }
++    }
++}
+ impl Cancellation for CancelFlag {
+     fn is_cancelled(&self) -> bool {
+         self.cancelled.load(Ordering::Acquire)
+@@ -260,6 +272,7 @@ pub fn run<T: Send>(
              let mut progress = ProgressRun::new()?;
              let result = tokio::runtime::Builder::new_multi_thread()
                  .worker_threads(workers.max(1))
@@ -551,14 +694,14 @@ index 4eedfbb..39d04e5 100644
                  .map_err(|e| BridgeError::new_err(e.to_string()))
                  .and_then(|runtime| call(&runtime, &progress));
 diff --git a/rust/py_bridge/src/lib.rs b/rust/py_bridge/src/lib.rs
-index 8980450..d4bacdf 100644
+index 8980450..0bb108c 100644
 --- a/rust/py_bridge/src/lib.rs
 +++ b/rust/py_bridge/src/lib.rs
 @@ -22,6 +22,7 @@ pub mod writer;
  
  #[pymodule]
  fn _rust_il(module: &Bound<'_, PyModule>) -> PyResult<()> {
-+    module.add("ZHIYI_PAGE_BATCHING", 9)?;
++    module.add("ZHIYI_PAGE_BATCHING", 10)?;
      module.add(
          "ParserResourceLimitError",
          module
@@ -706,7 +849,7 @@ index a9b948e..d6a80e4 100644
  }
  
 diff --git a/rust/py_bridge/src/translation/llm_only.rs b/rust/py_bridge/src/translation/llm_only.rs
-index 822cc61..f1b3f12 100644
+index 822cc61..5129bb5 100644
 --- a/rust/py_bridge/src/translation/llm_only.rs
 +++ b/rust/py_bridge/src/translation/llm_only.rs
 @@ -1,10 +1,11 @@
@@ -724,7 +867,7 @@ index 822cc61..f1b3f12 100644
  use babeldoc_ir::{
      IneligibleReason, ParagraphTranslationOutcome, PassthroughReason, SkipTranslationReason,
      StylesAndFormulasIrDocument, StylesAndFormulasParagraph, TranslationFailureKind,
-@@ -20,22 +21,19 @@ use babeldoc_pipeline_stages::{
+@@ -20,22 +21,52 @@ use babeldoc_pipeline_stages::{
              build_skipped_translation_outcome, build_translated_outcome,
              classify_passthrough_reason,
          },
@@ -737,6 +880,7 @@ index 822cc61..f1b3f12 100644
      prelude::*,
      types::{PyDict, PyTuple},
  };
++use sha2::{Digest, Sha256};
  use std::{
 -    collections::{HashMap, HashSet},
 -    sync::{
@@ -744,14 +888,46 @@ index 822cc61..f1b3f12 100644
 -        atomic::{AtomicBool, AtomicUsize, Ordering},
 -    },
 +    collections::{BTreeMap, HashMap, VecDeque},
++    future::{Future, poll_fn},
 +    sync::Arc,
++    task::Poll,
      time::Duration,
  };
-+use tokio::{task::JoinSet, time::Instant};
++use tokio::{
++    task::{JoinError, JoinSet},
++    time::Instant,
++};
++
++async fn wait_for_work<T: 'static>(
++    requests: &mut JoinSet<T>,
++    deadline: Option<Instant>,
++    flag: &CancelFlag,
++) -> Option<Result<T, JoinError>> {
++    let mut cancelled = std::pin::pin!(flag.wait_cancelled());
++    let mut timer = deadline.map(|at| Box::pin(tokio::time::sleep_until(at)));
++    poll_fn(|cx| {
++        if cancelled.as_mut().poll(cx).is_ready() {
++            return Poll::Ready(None);
++        }
++        if !requests.is_empty()
++            && let Poll::Ready(result) = requests.poll_join_next(cx)
++        {
++            return Poll::Ready(result);
++        }
++        if timer
++            .as_mut()
++            .is_some_and(|timer| timer.as_mut().poll(cx).is_ready())
++        {
++            return Poll::Ready(None);
++        }
++        Poll::Pending
++    })
++    .await
++}
  
  #[derive(Clone)]
  struct Work {
-@@ -46,42 +44,76 @@ struct Work {
+@@ -46,42 +77,131 @@ struct Work {
      local_title_context: Option<(String, String)>,
      inputs: Vec<String>,
      prepare_error: Option<String>,
@@ -799,10 +975,12 @@ index 822cc61..f1b3f12 100644
 +    prompt: String,
 +    tokens: usize,
 +    output: Option<usize>,
++    request_id: Option<usize>,
 +    attempts: u32,
 +    queued_at: Instant,
 +    ready_at: Instant,
 +    prepared: bool,
++    regrouped: bool,
 +}
 +
 +impl Queued {
@@ -813,10 +991,12 @@ index 822cc61..f1b3f12 100644
 +            prompt,
 +            tokens,
 +            output,
++            request_id: None,
 +            attempts: 0,
 +            queued_at: now,
 +            ready_at: now,
 +            prepared: false,
++            regrouped: false,
 +        }
 +    }
 +
@@ -836,13 +1016,64 @@ index 822cc61..f1b3f12 100644
 +    prompt: String,
 +    parts: BTreeMap<Vec<usize>, String>,
 +    pending: usize,
-+    failure: Option<String>,
++    failure: Option<SingleFailure>,
 +    repaired: bool,
  }
  
 -enum ScheduledWork {
 -    Checkpoint,
 -    Batch(Work),
++#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
++enum SingleFailure {
++    Invalid,
++    Context,
++    Engine,
++    OptionRejected,
++    Throttled,
++    Transient,
++}
++
++impl SingleFailure {
++    fn retry_kind(status: &str) -> Option<Self> {
++        match status {
++            "transient" => Some(Self::Transient),
++            "throttle" => Some(Self::Throttled),
++            "option" => Some(Self::OptionRejected),
++            _ => None,
++        }
++    }
++
++    fn message(self) -> &'static str {
++        match self {
++            Self::Invalid => "服务未返回可用的单段译文",
++            Self::Context => "译文超出模型上下文或输出预算",
++            Self::Engine => "翻译引擎未能完成段落请求",
++            Self::OptionRejected => "模型请求参数不兼容，已达到重试上限",
++            Self::Throttled => "服务持续限流，已达到重试上限",
++            Self::Transient => "网络或服务异常，已达到重试上限",
++        }
++    }
++}
++
++impl Single {
++    fn finish_part(&mut self, path: Vec<usize>, result: Result<String, SingleFailure>) -> bool {
++        match result {
++            Ok(text) => {
++                self.parts.insert(path, text);
++            }
++            Err(failure) => {
++                self.failure = self.failure.max(Some(failure));
++            }
++        }
++        self.pending -= 1;
++        self.pending == 0
++    }
++
++    fn can_repair(&self) -> bool {
++        !self.repaired && matches!(self.failure, None | Some(SingleFailure::Invalid))
++    }
++}
++
 +fn tracking_slot(
 +    tracking: &mut stage::DocumentTracking,
 +    (kind, group, index): Position,
@@ -855,7 +1086,7 @@ index 822cc61..f1b3f12 100644
  }
  
  fn py_error(error: impl std::fmt::Display) -> PyErr {
-@@ -174,34 +206,12 @@ pub(crate) fn materialize_applied_paragraph(
+@@ -174,34 +294,12 @@ pub(crate) fn materialize_applied_paragraph(
      }
  }
  
@@ -891,7 +1122,7 @@ index 822cc61..f1b3f12 100644
  ) -> PyResult<(Py<PyTuple>, Py<PyDict>)> {
      let args = PyTuple::new(py, [text])?.unbind();
      let params = PyDict::new(py);
-@@ -209,6 +219,9 @@ fn request_args(
+@@ -209,6 +307,9 @@ fn request_args(
      if json_mode {
          params.set_item("request_json_mode", true)?;
      }
@@ -901,7 +1132,7 @@ index 822cc61..f1b3f12 100644
      let kwargs = PyDict::new(py);
      kwargs.set_item("rate_limit_params", params)?;
      Ok((args, kwargs.unbind()))
-@@ -221,6 +234,7 @@ fn pages_and_jobs(
+@@ -221,6 +322,7 @@ fn pages_and_jobs(
      patterns: &ordinary_stage::PlaceholderPatterns,
      allow_rich: bool,
      min_text_length: usize,
@@ -909,7 +1140,7 @@ index 822cc61..f1b3f12 100644
      mapper: &FontMapperHandle,
  ) -> PyResult<(
      Vec<Vec<stage::ParagraphFacts>>,
-@@ -239,6 +253,7 @@ fn pages_and_jobs(
+@@ -239,6 +341,7 @@ fn pages_and_jobs(
          allow_rich,
          min_text_length,
          true,
@@ -917,7 +1148,7 @@ index 822cc61..f1b3f12 100644
          mapper,
      )?;
      let mut pages = page_lengths
-@@ -246,6 +261,7 @@ fn pages_and_jobs(
+@@ -246,6 +349,7 @@ fn pages_and_jobs(
          .map(|length| vec![None; *length])
          .collect::<Vec<Vec<Option<stage::ParagraphFacts>>>>();
      for job in &jobs {
@@ -925,7 +1156,7 @@ index 822cc61..f1b3f12 100644
          pages[job.page][job.paragraph] = Some(stage::ParagraphFacts {
              debug_id: job.debug_id.clone(),
              unicode: job.unicode_present.then(|| job.text.clone()),
-@@ -255,6 +271,8 @@ fn pages_and_jobs(
+@@ -255,6 +359,8 @@ fn pages_and_jobs(
              placeholder_only: job.placeholder_only,
              invisible_metadata: job.invisible_metadata,
              box_y2: job.box_y2,
@@ -934,7 +1165,7 @@ index 822cc61..f1b3f12 100644
              title: job.title_paragraph,
          });
      }
-@@ -294,13 +312,35 @@ pub fn process(
+@@ -294,13 +400,35 @@ pub fn process(
      config: &Bound<'_, PyAny>,
      shared_context: &Bound<'_, PyAny>,
      mapper: &FontMapperHandle,
@@ -972,7 +1203,7 @@ index 822cc61..f1b3f12 100644
      let root = crate::shared_context::root_from_handle(shared_context)?;
      let initial_first = root.first_paragraph().map(|title| {
          (
-@@ -343,6 +383,7 @@ pub fn process(
+@@ -343,6 +471,7 @@ pub fn process(
          &patterns,
          !disable_rich,
          min_length,
@@ -980,7 +1211,7 @@ index 822cc61..f1b3f12 100644
          mapper,
      )?;
      let first_title = jobs.iter().find(|job| job.title_paragraph).map(|job| {
-@@ -398,10 +439,31 @@ pub fn process(
+@@ -398,10 +527,31 @@ pub fn process(
      for job in jobs {
          by_id.insert((job.page, job.paragraph), job);
      }
@@ -1014,7 +1245,7 @@ index 822cc61..f1b3f12 100644
          let work_jobs = batch
              .paragraphs
              .iter()
-@@ -409,19 +471,10 @@ pub fn process(
+@@ -409,19 +559,10 @@ pub fn process(
              .collect::<Vec<_>>();
          let mut inputs = Vec::new();
          let mut json_items = Vec::new();
@@ -1038,7 +1269,7 @@ index 822cc61..f1b3f12 100644
                  continue;
              }
              let label = job.layout_label.clone();
-@@ -430,6 +483,7 @@ pub fn process(
+@@ -430,6 +571,7 @@ pub fn process(
                  .flatten();
              inputs.push(input.text.clone());
              json_items.push((input.text.clone(), label, hint));
@@ -1046,7 +1277,7 @@ index 822cc61..f1b3f12 100644
          }
          let serialized = stage::batch_json(&json_items, formula_hints);
          let matching_text = json_items
-@@ -437,12 +491,18 @@ pub fn process(
+@@ -437,12 +579,18 @@ pub fn process(
              .map(|(input, _, _)| input.as_str())
              .collect::<Vec<_>>()
              .join("\n");
@@ -1068,7 +1299,7 @@ index 822cc61..f1b3f12 100644
              )
          } else {
              (cross_title.as_ref(), cross_recent.as_ref())
-@@ -460,134 +520,215 @@ pub fn process(
+@@ -460,134 +608,278 @@ pub fn process(
          );
          let title_context = title_value.cloned();
          let local_title_context = local_title_value.cloned();
@@ -1246,7 +1477,6 @@ index 822cc61..f1b3f12 100644
 -                })
 -                .cloned()
 -                .map(ScheduledWork::Batch),
--        );
 +    let tracking_path = config
 +        .call_method1("get_working_file_path", ("translate_tracking.json",))?
 +        .str()?
@@ -1254,8 +1484,69 @@ index 822cc61..f1b3f12 100644
 +        .to_owned();
 +    let write_tracking =
 +        config.getattr("debug")?.extract::<bool>()? || !config.getattr("working_dir")?.is_none();
++    let engine_scope = translator
++        .getattr("translator")
++        .ok()
++        .and_then(|engine| engine.getattr("document_cache_scope").ok())
++        .and_then(|scope| scope.extract::<String>().ok());
++    let glossary_entries: Vec<_> = glossaries
++        .iter()
++        .map(|glossary| {
++            (
++                &glossary.name,
++                glossary
++                    .entries
++                    .iter()
++                    .map(|entry| (&entry.source, &entry.target, &entry.target_language))
++                    .collect::<Vec<_>>(),
++            )
++        })
++        .collect();
++    let glossary_scope = Sha256::digest(serde_json::to_vec(&glossary_entries).map_err(py_error)?);
 +    let mut keys = HashMap::new();
 +    for work in &works {
++        // Sign the original work and all of its fallback contexts. Runtime splits
++        // use subsets of this work, so successful paragraphs can resume across splits.
++        let mut context = Sha256::new();
++        context.update(glossary_scope);
++        context.update(
++            serde_json::to_vec(&(
++                "paragraph-v2",
++                &engine_scope,
++                planner_version,
++                formula_hints,
++                &work.prompt,
++            ))
++            .map_err(py_error)?,
+         );
++        for job in &work.jobs {
++            // Inputs contain the formula source text and the rich-text token mapping.
++            // Render the title hints without retaining the parser's random debug IDs.
++            let title_hint = ordinary_stage::context_block(
++                job.title
++                    .as_ref()
++                    .map(|(id, text)| (id.as_str(), text.as_str())),
++                job.local_title
++                    .as_ref()
++                    .map(|(id, text)| (id.as_str(), text.as_str())),
++                None,
++            );
++            context.update(format!(
++                "{:?}\n",
++                (
++                    title_hint,
++                    &job.layout_label,
++                    job.vertical,
++                    &job.input,
++                    &job.fallback_input,
++                )
++            ));
++        }
++        let signature: String = context
++            .finalize()
++            .iter()
++            .map(|byte| format!("{byte:02x}"))
++            .collect();
 +        for (index, job) in work.jobs.iter().enumerate() {
 +            let id = ParagraphId {
 +                page: job.page,
@@ -1270,7 +1561,9 @@ index 822cc61..f1b3f12 100644
 +            slot.placeholders = ordinary::tracking_placeholders(input);
 +            slot.original_placeholders = input.original_tokens.clone();
 +            let page = document.pages()[id.page].page_number().0;
-+            keys.insert(id, format!("{page}/{}:{}", id.index, input.text));
++            let paragraph_id = format!("{page}/{}", id.index);
++            keys.insert(id, format!("{signature}/{paragraph_id}"));
++            slot.paragraph_id = Some(paragraph_id);
 +        }
      }
 -    let planned = works
@@ -1389,7 +1682,7 @@ index 822cc61..f1b3f12 100644
              let progress = progress_run
                  .start(
                      monitor,
-@@ -596,461 +737,786 @@ pub fn process(
+@@ -596,461 +888,802 @@ pub fn process(
                      Duration::from_millis(30),
                  )
                  .map_err(ProgressError::into_python)?;
@@ -1423,6 +1716,7 @@ index 822cc61..f1b3f12 100644
 +                    .map(Queued::batch)
 +                    .collect();
 +                let mut requests = JoinSet::new();
++                let mut next_request = 0;
 +                let mut singles = HashMap::<ParagraphId, Single>::new();
 +                let mut applied = HashMap::new();
 +                let mut failed = HashMap::new();
@@ -1437,6 +1731,7 @@ index 822cc61..f1b3f12 100644
 +                              text: &str,
 +                              fallback: bool,
 +                              prompt: &str,
++                              request_item: Option<(usize, usize)>,
 +                              tracking: &mut stage::DocumentTracking,
 +                              applied: &mut HashMap<_, _>|
 +                 -> PyResult<bool> {
@@ -1450,7 +1745,12 @@ index 822cc61..f1b3f12 100644
 +                        &job.input
 +                    }) else {
 +                        return Ok(false);
-+                    };
+                     };
+-                    if work.inputs.is_empty() {
+-                        if work.skipped_count > 0 {
+-                            progress
+-                                .report(work.skipped_count as u64, None)
+-                                .map_err(|e| e.into_python())?;
 +                    let slot = tracking_slot(tracking, tracker_positions[&id]);
 +                    if fallback {
 +                        slot.input = Some(input.text.clone());
@@ -1462,6 +1762,8 @@ index 822cc61..f1b3f12 100644
 +                            .push(ordinary_stage::LlmTracking {
 +                                input: prompt.to_owned(),
 +                                output: text.to_owned(),
++                                request_id: request_item.map(|(id, _)| id),
++                                request_item_id: request_item.map(|(_, index)| index),
 +                                ..Default::default()
 +                            });
 +                    }
@@ -1514,12 +1816,7 @@ index 822cc61..f1b3f12 100644
 +                    let job = &by_id[&(id.page, id.index)];
 +                    let Some(input) = job.fallback_input.clone() else {
 +                        return Ok(Some("No safe single-paragraph input".into()));
-                     };
--                    if work.inputs.is_empty() {
--                        if work.skipped_count > 0 {
--                            progress
--                                .report(work.skipped_count as u64, None)
--                                .map_err(|e| e.into_python())?;
++                    };
 +                    let hint = formula_hints
 +                        .then(|| ordinary::formula_hint(&input))
 +                        .flatten();
@@ -1550,7 +1847,7 @@ index 822cc61..f1b3f12 100644
 +                                .extract()
 +                        })?;
 +                        if let Some(text) = saved
-+                            && accept(id, &text, true, &prompt, tracking, applied)?
++                            && accept(id, &text, true, &prompt, None, tracking, applied)?
 +                        {
 +                            save(vec![(keys[&id].clone(), text, true)])?;
 +                            return Ok(None);
@@ -1646,22 +1943,16 @@ index 822cc61..f1b3f12 100644
 +                };
 +                loop {
 +                    flag.checkpoint()?;
-+                    if let Some(gate) = gate {
-+                        Python::attach(|py| {
-+                            gate.bind(py)
-+                                .call_method1("dispatch_state", (queue.len(), requests.len()))
-+                                .map(|_| ())
-+                        })?;
-+                    }
-+                    let mut next_delay = Duration::from_millis(50);
++                    let mut deadline = None::<Instant>;
 +                    // Rotate tasks blocked by a per-task retry deadline or a larger TPM cost.
 +                    let mut remaining = queue.len();
 +                    while requests.len() < workers && remaining > 0 {
++                        flag.checkpoint()?;
 +                        remaining -= 1;
 +                        let mut task = queue.pop_front().expect("queue length tracked");
 +                        let now = Instant::now();
 +                        if task.ready_at > now {
-+                            next_delay = next_delay.min(task.ready_at - now);
++                            deadline = Some(deadline.map_or(task.ready_at, |at| at.min(task.ready_at)));
 +                            queue.push_back(task);
 +                            continue;
 +                        }
@@ -1714,6 +2005,7 @@ index 822cc61..f1b3f12 100644
 +                                            &text,
 +                                            fallback,
 +                                            &task.prompt,
++                                            None,
 +                                            &mut tracking,
 +                                            &mut applied,
 +                                        )?;
@@ -1748,6 +2040,7 @@ index 822cc61..f1b3f12 100644
 +                                            &item.output,
 +                                            false,
 +                                            &task.prompt,
++                                            None,
 +                                            &mut tracking,
 +                                            &mut applied,
 +                                        )?;
@@ -1786,6 +2079,7 @@ index 822cc61..f1b3f12 100644
 +                            if ids.len() != work.jobs.len() {
 +                                let mut fresh = Queued::batch(make_subset(work, &ids));
 +                                fresh.prepared = true;
++                                fresh.regrouped = task.regrouped;
 +                                queue.push_front(fresh);
 +                                remaining += 1;
 +                                continue;
@@ -1880,6 +2174,7 @@ index 822cc61..f1b3f12 100644
 +                                    for ids in groups.into_iter().rev() {
 +                                        let mut batch = Queued::batch(make_subset(work, &ids));
 +                                        batch.prepared = true;
++                                        batch.regrouped = task.regrouped;
 +                                        queue.push_front(batch);
 +                                    }
 +                                } else {
@@ -1910,11 +2205,6 @@ index 822cc61..f1b3f12 100644
 -                        let Some(input) = job.input.clone() else {
 -                            progress.report(1, None).map_err(|e| e.into_python())?;
 -                            continue;
--                        };
--                        if input.text.chars().count() < min_length {
--                            let slot = match work.batch.kind {
--                                stage::GroupKind::Page => {
--                                    &mut result_tracking.page[id.page].paragraph[id.index]
 +                        let batch = matches!(task.payload, Payload::Batch(_));
 +                        let (permit, cost) = if let Some((gate, engine)) = &controller {
 +                            let result = Python::attach(|py| -> PyResult<_> {
@@ -1952,72 +2242,36 @@ index 822cc61..f1b3f12 100644
 +                                        Ok((
 +                                            task,
 +                                            None,
-+                                            ("split".into(), String::new(), None, false, 0, false),
++                                            ("context".into(), String::new(), None, false, 0, false),
 +                                        ))
 +                                    });
 +                                    continue;
-                                 }
--                                stage::GroupKind::CrossPage => {
--                                    &mut result_tracking.cross_page[work.tracker_group].paragraph
--                                        [tracker_index]
++                                }
 +                                Err(error) => return Err(error),
 +                            };
 +                            let Some(permit) = permit else {
 +                                if delay.is_infinite() {
++                                    deadline = None;
 +                                    queue.push_front(task);
 +                                    break;
-                                 }
--                                stage::GroupKind::CrossColumn => {
--                                    &mut result_tracking.cross_column[work.tracker_group].paragraph
--                                        [tracker_index]
-+                                if delay.is_finite() && delay < next_delay.as_secs_f64() {
-+                                    next_delay = Duration::from_secs_f64(delay.max(0.001));
-                                 }
++                                }
++                                let available_at = Instant::now()
++                                    + Duration::from_secs_f64(delay.clamp(0.001, 86400.0));
++                                deadline = Some(deadline.map_or(available_at, |at| at.min(available_at)));
 +                                queue.push_back(task);
 +                                continue;
-                             };
--                            slot.pdf_unicode = Some(job.text.clone());
--                            slot.input = Some(input.text.clone());
--                            slot.original_placeholders = input.original_tokens.clone();
--                            slot.placeholders = ordinary::tracking_placeholders(&input);
--                            progress.report(1, None).map_err(|e| e.into_python())?;
--                            continue;
--                        }
--                        let pos = input_position;
--                        input_position += 1;
--                        let (tracker_kind, tracker_group) =
--                            if work.batch.kind == stage::GroupKind::Page {
--                                (work.batch.kind, id.page)
--                            } else {
--                                (work.batch.kind, group_index)
--                            };
--                        let slot = match tracker_kind {
--                            stage::GroupKind::Page => {
--                                &mut result_tracking.page[tracker_group].paragraph[id.index]
--                            }
--                            stage::GroupKind::CrossPage => {
--                                &mut result_tracking.cross_page[tracker_group].paragraph
--                                    [tracker_index]
--                            }
--                            stage::GroupKind::CrossColumn => {
--                                &mut result_tracking.cross_column[tracker_group].paragraph
--                                    [tracker_index]
--                            }
++                            };
 +                            (Some(permit), cost)
 +                        } else {
 +                            (None, 0)
                          };
--                        if slot.input.is_none() {
--                            slot.pdf_unicode = Some(job.text.clone());
--                            slot.input = Some(input.text.clone());
--                            slot.original_placeholders = input.original_tokens.clone();
--                            slot.placeholders = ordinary::tracking_placeholders(&input);
--                            slot.multi_paragraph_id = Some(work.batch.id);
--                            slot.multi_paragraph_index = Some(pos);
--                            let mut llm_tracker = ordinary_stage::LlmTracking {
--                                input: if work.prepare_error.is_some() {
--                                    String::new()
+-                        if input.text.chars().count() < min_length {
+-                            let slot = match work.batch.kind {
+-                                stage::GroupKind::Page => {
+-                                    &mut result_tracking.page[id.page].paragraph[id.index]
 +                        task.attempts += 1;
++                        next_request += 1;
++                        task.request_id = Some(next_request);
 +                        let (method, args, kwargs, feedback) =
 +                            Python::attach(|py| -> PyResult<_> {
 +                                if let Some(permit) = permit {
@@ -2033,15 +2287,14 @@ index 822cc61..f1b3f12 100644
 +                                        ),
 +                                    )?;
 +                                    Ok(("document_request", args, None, Some(permit)))
-                                 } else {
--                                    work.prompt.clone()
--                                },
--                                output: tracker_output.clone().unwrap_or_default(),
--                                ..Default::default()
++                                } else {
 +                                    let (args, kwargs) =
 +                                        request_args(py, &task.prompt, task.tokens, batch, None)?;
 +                                    Ok(("llm_translate", args, Some(kwargs), None))
-+                                }
+                                 }
+-                                stage::GroupKind::CrossPage => {
+-                                    &mut result_tracking.cross_page[work.tracker_group].paragraph
+-                                        [tracker_index]
 +                            })?;
 +                        let service = Arc::clone(&service);
 +                        requests.spawn(async move {
@@ -2062,7 +2315,10 @@ index 822cc61..f1b3f12 100644
 +                            let reply: Reply = match response {
 +                                Ok(value) if feedback.is_some() => {
 +                                    Python::attach(|py| value.bind(py).extract())?
-+                                }
+                                 }
+-                                stage::GroupKind::CrossColumn => {
+-                                    &mut result_tracking.cross_column[work.tracker_group].paragraph
+-                                        [tracker_index]
 +                                Ok(value) => Python::attach(|py| -> PyResult<_> {
 +                                    let text =
 +                                        value.bind(py).extract::<String>().unwrap_or_default();
@@ -2072,59 +2328,32 @@ index 822cc61..f1b3f12 100644
 +                                    if feedback.is_none() =>
 +                                {
 +                                    ("failed".into(), error.to_string(), None, false, 0, false)
-+                                }
+                                 }
 +                                Err(error) => return Err(error.into_python()),
                              };
--                            if let Some(error) = &llm_error {
--                                llm_tracker.has_error = true;
--                                llm_tracker.error_message =
--                                    format!("Error {error} during translation. try fallback");
--                                llm_tracker.fallback_to_translate = true;
--                            } else if let Some((_, error, full_match)) =
--                                fallback_errors.iter().find(|(index, _, _)| *index == pos)
--                            {
--                                llm_tracker.has_error = true;
--                                llm_tracker.error_message = error.clone();
--                                llm_tracker.placeholder_full_match = *full_match;
--                                llm_tracker.fallback_to_translate = true;
--                            } else if fallback_indices.contains(&pos) {
--                                llm_tracker.fallback_to_translate = true;
--                            }
--                            slot.llm_translate_trackers.push(llm_tracker);
+-                            slot.pdf_unicode = Some(job.text.clone());
+-                            slot.input = Some(input.text.clone());
+-                            slot.original_placeholders = input.original_tokens.clone();
+-                            slot.placeholders = ordinary::tracking_placeholders(&input);
+-                            progress.report(1, None).map_err(|e| e.into_python())?;
+-                            continue;
 +                            Ok::<_, PyErr>((task, feedback, reply))
 +                        });
 +                    }
++                    if let Some(gate) = gate {
++                        Python::attach(|py| {
++                            gate.bind(py)
++                                .call_method1("dispatch_state", (queue.len(), requests.len()))
++                                .map(|_| ())
++                        })?;
++                    }
 +                    if requests.is_empty() && queue.is_empty() {
-+                        if let Some(gate) = gate {
-+                            Python::attach(|py| gate.bind(py).call_method1("dispatch_state", (0, 0)).map(|_| ()))?;
-                         }
--                        let matching_outputs = item_outputs
--                            .iter()
--                            .filter(|(index, _)| *index == pos)
--                            .map(|(_, text)| text.clone())
--                            .collect::<Vec<_>>();
--                        for text in matching_outputs {
--                            outputs.push(Output {
--                                job: job.clone(),
--                                input: input.clone(),
--                                text,
--                                fallback: false,
--                                fallback_prompt: None,
--                                tracker_kind,
--                                tracker_group,
--                                tracker_index,
--                            });
--                            progress.report(1, None).map_err(|e| e.into_python())?;
 +                        break;
 +                    }
-+                    if requests.is_empty() {
-+                        tokio::time::sleep(next_delay).await;
-+                        continue;
++                    if requests.len() == workers {
++                        deadline = None;
 +                    }
-+                    let joined = tokio::time::timeout(next_delay, requests.join_next())
-+                        .await
-+                        .ok()
-+                        .flatten();
++                    let joined = wait_for_work(&mut requests, deadline, &flag).await;
 +                    let Some(joined) = joined else {
 +                        continue;
 +                    };
@@ -2133,13 +2362,12 @@ index 822cc61..f1b3f12 100644
 +                        feedback,
 +                        (status, text, retry_after, truncated, completion, estimated),
 +                    ) = joined.map_err(py_error)??;
-+                    if status == "retry" && task.attempts < 3 {
++                    let exhausted = SingleFailure::retry_kind(&status);
++                    if exhausted.is_some() && task.attempts < 3 {
 +                        let base = f64::from(1 << (task.attempts - 1));
-+                        let delay = match retry_after {
-+                            Some(0.0) => 0.0, // 429 uses the shared cooldown; option negotiation can retry immediately.
-+                            Some(delay) => base.max(delay),
-+                            None => base,
-+                        };
++                        let delay = if status == "transient" {
++                            base.max(retry_after.unwrap_or_default()).min(86400.0)
++                        } else { 0.0 }; // Throttling already updates the shared cooldown.
 +                        if let Some(gate) = gate {
 +                            Python::attach(|py| {
 +                                gate.bind(py)
@@ -2147,17 +2375,17 @@ index 822cc61..f1b3f12 100644
 +                                    .map(|_| ())
 +                            })?;
                          }
--                        let fallback_times = fallback_indices
--                            .iter()
--                            .filter(|index| **index == pos)
--                            .count();
--                        if fallback_times > 0 {
--                            slot.pdf_unicode = Some(job.tracker_unicode.clone());
--                            if let Some(fallback_input) = &job.fallback_input {
--                                slot.input = Some(fallback_input.text.clone());
--                                slot.original_placeholders = fallback_input.original_tokens.clone();
--                                slot.placeholders =
--                                    ordinary::tracking_placeholders(fallback_input);
+-                        let pos = input_position;
+-                        input_position += 1;
+-                        let (tracker_kind, tracker_group) =
+-                            if work.batch.kind == stage::GroupKind::Page {
+-                                (work.batch.kind, id.page)
+-                            } else {
+-                                (work.batch.kind, group_index)
+-                            };
+-                        let slot = match tracker_kind {
+-                            stage::GroupKind::Page => {
+-                                &mut result_tracking.page[tracker_group].paragraph[id.index]
 +                        task.ready_at =
 +                            Instant::now() + Duration::from_secs_f64(delay.min(86400.0));
 +                        task.queued_at = task.ready_at;
@@ -2185,6 +2413,7 @@ index 822cc61..f1b3f12 100644
 +                                        &item.output,
 +                                        false,
 +                                        &task.prompt,
++                                        task.request_id.map(|id| (id, index)),
 +                                        &mut tracking,
 +                                        &mut applied,
 +                                    )?
@@ -2199,10 +2428,199 @@ index 822cc61..f1b3f12 100644
 +                                        .push(ordinary_stage::LlmTracking {
 +                                            input: task.prompt.clone(),
 +                                            has_error: true,
-+                                            fallback_to_translate: true,
++                                            fallback_to_translate: exhausted.is_none(),
++                                            error_message: exhausted.map_or_else(|| parsed.fallback_errors.iter()
++                                                .find(|(item, _, _)| *item == index)
++                                                .map(|(_, message, _)| message.clone())
++                                                .unwrap_or_else(|| "批次缺少可用译文".into()), |kind| kind.message().into()),
++                                            request_id: task.request_id,
++                                            request_item_id: task.request_id.map(|_| index),
 +                                            ..Default::default()
 +                                        });
 +                                    missing.push(id);
++                                }
+                             }
+-                            stage::GroupKind::CrossPage => {
+-                                &mut result_tracking.cross_page[tracker_group].paragraph
+-                                    [tracker_index]
++                            if missing.is_empty() {
++                                cache_reply = Some(text);
+                             }
+-                            stage::GroupKind::CrossColumn => {
+-                                &mut result_tracking.cross_column[tracker_group].paragraph
+-                                    [tracker_index]
++                            save(std::mem::take(&mut saved))?;
++                            if status == "ok" || status == "context" {
++                                if truncated
++                                    || missing.len() * 2 > work.jobs.len()
++                                    || status == "context"
++                                {
++                                    healthy = 0;
++                                    if work.jobs.len() > 1 {
++                                        target = Some(
++                                            target.map_or(task.tokens, |old| old.min(task.tokens))
++                                                * 2
++                                                / 3,
++                                        );
++                                        reductions += 1;
++                                    }
++                                } else if let Some(size) = target
++                                    && missing.is_empty()
++                                    && task.tokens * 2 >= size
++                                {
++                                    healthy += 1;
++                                    if healthy >= 4 {
++                                        target = Some((size * 5 / 4).max(size + 1));
++                                        healthy = 0;
++                                    }
++                                }
+                             }
+-                        };
+-                        if slot.input.is_none() {
+-                            slot.pdf_unicode = Some(job.text.clone());
+-                            slot.input = Some(input.text.clone());
+-                            slot.original_placeholders = input.original_tokens.clone();
+-                            slot.placeholders = ordinary::tracking_placeholders(&input);
+-                            slot.multi_paragraph_id = Some(work.batch.id);
+-                            slot.multi_paragraph_index = Some(pos);
+-                            let mut llm_tracker = ordinary_stage::LlmTracking {
+-                                input: if work.prepare_error.is_some() {
+-                                    String::new()
+-                                } else {
+-                                    work.prompt.clone()
+-                                },
+-                                output: tracker_output.clone().unwrap_or_default(),
+-                                ..Default::default()
+-                            };
+-                            if let Some(error) = &llm_error {
+-                                llm_tracker.has_error = true;
+-                                llm_tracker.error_message =
+-                                    format!("Error {error} during translation. try fallback");
+-                                llm_tracker.fallback_to_translate = true;
+-                            } else if let Some((_, error, full_match)) =
+-                                fallback_errors.iter().find(|(index, _, _)| *index == pos)
+-                            {
+-                                llm_tracker.has_error = true;
+-                                llm_tracker.error_message = error.clone();
+-                                llm_tracker.placeholder_full_match = *full_match;
+-                                llm_tracker.fallback_to_translate = true;
+-                            } else if fallback_indices.contains(&pos) {
+-                                llm_tracker.fallback_to_translate = true;
++                            if let Some(failure) = exhausted {
++                                for id in missing {
++                                    failed.insert((id.page, id.index), failure.message().into());
++                                    progress.report(1, None).map_err(ProgressError::into_python)?;
++                                }
++                            } else if (truncated || status == "context" || (status == "ok" && served == 0 && !task.regrouped)) && missing.len() > 1 {
++                                let middle = missing.len().div_ceil(2);
++                                for ids in missing.chunks(middle).rev() {
++                                    let mut batch = Queued::batch(make_subset(&work, ids));
++                                    batch.prepared = true;
++                                    batch.regrouped = true;
++                                    queue.push_front(batch);
++                                }
++                            } else {
++                                for id in missing.into_iter().rev() {
++                                    counters.1 += 1;
++                                    if let Some(error) = enqueue_single(
++                                        id,
++                                        &work,
++                                        &mut queue,
++                                        &mut singles,
++                                        &mut tracking,
++                                        &mut applied,
++                                    )? {
++                                        failed.insert((id.page, id.index), error);
++                                        progress
++                                            .report(1, None)
++                                            .map_err(ProgressError::into_python)?;
++                                    }
++                                }
+                             }
+-                            slot.llm_translate_trackers.push(llm_tracker);
+                         }
+-                        let matching_outputs = item_outputs
+-                            .iter()
+-                            .filter(|(index, _)| *index == pos)
+-                            .map(|(_, text)| text.clone())
+-                            .collect::<Vec<_>>();
+-                        for text in matching_outputs {
+-                            outputs.push(Output {
+-                                job: job.clone(),
+-                                input: input.clone(),
+-                                text,
+-                                fallback: false,
+-                                fallback_prompt: None,
+-                                tracker_kind,
+-                                tracker_group,
+-                                tracker_index,
+-                            });
+-                            progress.report(1, None).map_err(|e| e.into_python())?;
+-                        }
+-                        let fallback_times = fallback_indices
+-                            .iter()
+-                            .filter(|index| **index == pos)
+-                            .count();
+-                        if fallback_times > 0 {
+-                            slot.pdf_unicode = Some(job.tracker_unicode.clone());
+-                            if let Some(fallback_input) = &job.fallback_input {
+-                                slot.input = Some(fallback_input.text.clone());
+-                                slot.original_placeholders = fallback_input.original_tokens.clone();
+-                                slot.placeholders =
+-                                    ordinary::tracking_placeholders(fallback_input);
++                        Payload::Single {
++                            id,
++                            path,
++                            can_split,
++                        } => {
++                            let state = singles
++                                .get_mut(&id)
++                                .expect("single is tracked while queued");
++                            if (truncated || status == "context")
++                                && can_split
++                                && let Some(engine) = engine
++                            {
++                                let parts = Python::attach(|py| {
++                                    engine
++                                        .bind(py)
++                                        .call_method1(
++                                            "document_single_parts",
++                                            (&task.prompt, true),
++                                        )?
++                                        .extract::<Vec<(String, Option<usize>)>>()
++                                });
++                                match parts {
++                                    Ok(parts) if parts.len() > 1 => {
++                                        state.pending += parts.len() - 1;
++                                        let per_part = task.tokens.div_ceil(parts.len());
++                                        for (index, (part, output)) in
++                                            parts.into_iter().enumerate().rev()
++                                        {
++                                            let mut part_path = path.clone();
++                                            part_path.push(index);
++                                            queue.push_front(Queued::new(
++                                                Payload::Single {
++                                                    id,
++                                                    path: part_path,
++                                                    can_split: false,
++                                                },
++                                                part,
++                                                per_part,
++                                                output,
++                                            ));
++                                        }
++                                        continue;
++                                    }
++                                    Err(error)
++                                        if !Python::attach(|py| {
++                                            error.is_instance_of::<pyo3::exceptions::PyValueError>(
++                                                py,
++                                            )
++                                        }) =>
++                                    {
++                                        return Err(error);
++                                    }
++                                    _ => {}
 +                                }
                              }
 -                        }
@@ -2212,14 +2630,19 @@ index 822cc61..f1b3f12 100644
 -                            else {
 -                                progress.report(1, None).map_err(|e| e.into_python())?;
 -                                continue;
--                            };
++                            let result = if status == "ok" && !truncated && !text.trim().is_empty() {
++                                Ok(text)
++                            } else {
++                                Err(exhausted.unwrap_or(if truncated || status == "context" {
++                                    SingleFailure::Context
++                                } else if status == "ok" { SingleFailure::Invalid }
++                                else { SingleFailure::Engine }))
+                             };
 -                            let text = request.text.clone();
 -                            if text.chars().count() < min_length {
 -                                progress.report(1, None).map_err(|e| e.into_python())?;
 -                                continue;
-+                            if missing.is_empty() {
-+                                cache_reply = Some(text);
-                             }
+-                            }
 -                            let (fallback_title, fallback_local) = (
 -                                work.title_context.as_ref(),
 -                                work.local_title_context.as_ref(),
@@ -2279,152 +2702,7 @@ index 822cc61..f1b3f12 100644
 -                                            tracker_group: indices.1,
 -                                            tracker_index: indices.2,
 -                                        })))
--                                    }
--                                    Ok(None) => Ok(PoolBOutcome::Done(None)),
--                                    Err(crate::callbacks::CallbackError::Python(err)) => {
--                                        babeldoc_ir::known_wrong!(
--                                            id = "H1-pool-b-silent",
--                                            stage = "Translation",
--                                            summary = "Catches fallback pool_b Python translator exceptions into TranslatorError passthrough without adding a ContentFilterHint or failing the stage",
--                                            stage2_note = "Surface pool_b TranslatorError outcomes to callers/readers instead of silent source passthrough in M4",
-+                            save(std::mem::take(&mut saved))?;
-+                            if status == "ok" || status == "split" {
-+                                if truncated
-+                                    || missing.len() * 2 > work.jobs.len()
-+                                    || status == "split"
-+                                {
-+                                    healthy = 0;
-+                                    if work.jobs.len() > 1 {
-+                                        target = Some(
-+                                            target.map_or(task.tokens, |old| old.min(task.tokens))
-+                                                * 2
-+                                                / 3,
-                                         );
--                                        Ok(PoolBOutcome::PythonError {
--                                            page: job_for_task.page,
--                                            paragraph: job_for_task.paragraph,
--                                            message: err.to_string(),
--                                        })
-+                                        reductions += 1;
-                                     }
--                                    Err(crate::callbacks::CallbackError::Bridge(error)) => {
--                                        Err(py_error(error))
-+                                } else if let Some(size) = target
-+                                    && missing.is_empty()
-+                                    && task.tokens * 2 >= size
-+                                {
-+                                    healthy += 1;
-+                                    if healthy >= 4 {
-+                                        target = Some((size * 5 / 4).max(size + 1));
-+                                        healthy = 0;
-                                     }
-                                 }
--                            });
-+                            }
-+                            if status == "retry" {
-+                                for id in missing {
-+                                    failed.insert((id.page, id.index), "模型请求达到重试上限".into());
-+                                    progress.report(1, None).map_err(ProgressError::into_python)?;
-+                                }
-+                            } else if (truncated || status == "split") && missing.len() > 1 {
-+                                let middle = missing.len().div_ceil(2);
-+                                for ids in missing.chunks(middle).rev() {
-+                                    let mut batch = Queued::batch(make_subset(&work, ids));
-+                                    batch.prepared = true;
-+                                    queue.push_front(batch);
-+                                }
-+                            } else {
-+                                for id in missing.into_iter().rev() {
-+                                    counters.1 += 1;
-+                                    if let Some(error) = enqueue_single(
-+                                        id,
-+                                        &work,
-+                                        &mut queue,
-+                                        &mut singles,
-+                                        &mut tracking,
-+                                        &mut applied,
-+                                    )? {
-+                                        failed.insert((id.page, id.index), error);
-+                                        progress
-+                                            .report(1, None)
-+                                            .map_err(ProgressError::into_python)?;
-+                                    }
-+                                }
-+                            }
-                         }
--                    }
--                }
--                while let Some(joined) = b_tasks.join_next().await {
--                    match joined.map_err(py_error)?? {
--                        PoolBOutcome::Done(Some(output)) => outputs.push(output),
--                        PoolBOutcome::Done(None) => {}
--                        PoolBOutcome::PythonError {
--                            page,
--                            paragraph,
--                            message,
-+                        Payload::Single {
-+                            id,
-+                            path,
-+                            can_split,
-                         } => {
--                            pool_b_errors.insert((page, paragraph), message);
-+                            let state = singles
-+                                .get_mut(&id)
-+                                .expect("single is tracked while queued");
-+                            if (truncated || status == "split")
-+                                && can_split
-+                                && let Some(engine) = engine
-+                            {
-+                                let parts = Python::attach(|py| {
-+                                    engine
-+                                        .bind(py)
-+                                        .call_method1(
-+                                            "document_single_parts",
-+                                            (&task.prompt, true),
-+                                        )?
-+                                        .extract::<Vec<(String, Option<usize>)>>()
-+                                });
-+                                match parts {
-+                                    Ok(parts) if parts.len() > 1 => {
-+                                        state.pending += parts.len() - 1;
-+                                        let per_part = task.tokens.div_ceil(parts.len());
-+                                        for (index, (part, output)) in
-+                                            parts.into_iter().enumerate().rev()
-+                                        {
-+                                            let mut part_path = path.clone();
-+                                            part_path.push(index);
-+                                            queue.push_front(Queued::new(
-+                                                Payload::Single {
-+                                                    id,
-+                                                    path: part_path,
-+                                                    can_split: false,
-+                                                },
-+                                                part,
-+                                                per_part,
-+                                                output,
-+                                            ));
-+                                        }
-+                                        continue;
-+                                    }
-+                                    Err(error)
-+                                        if !Python::attach(|py| {
-+                                            error.is_instance_of::<pyo3::exceptions::PyValueError>(
-+                                                py,
-+                                            )
-+                                        }) =>
-+                                    {
-+                                        return Err(error);
-+                                    }
-+                                    _ => {}
-+                                }
-+                            }
-+                            if status == "ok" && !truncated && !text.trim().is_empty() {
-+                                state.parts.insert(path, text);
-+                            } else {
-+                                state.failure = Some("服务未返回可用的单段译文".into());
-+                            }
-+                            state.pending -= 1;
-+                            if state.pending == 0 {
++                            if state.finish_part(path, result) {
 +                                let mut state = singles.remove(&id).unwrap();
 +                                let joined = std::mem::take(&mut state.parts)
 +                                    .into_values().collect::<String>();
@@ -2434,6 +2712,7 @@ index 822cc61..f1b3f12 100644
 +                                        &joined,
 +                                        true,
 +                                        &state.prompt,
++                                        None,
 +                                        &mut tracking,
 +                                        &mut applied,
 +                                    )?
@@ -2443,8 +2722,24 @@ index 822cc61..f1b3f12 100644
 +                                    saved.push((keys[&id].clone(), joined.clone(), true));
 +                                    if state.prompt == task.prompt {
 +                                        cache_reply = Some(joined);
-+                                    }
-+                                } else if status == "ok" && !state.repaired && let Some(engine) = engine {
+                                     }
+-                                    Ok(None) => Ok(PoolBOutcome::Done(None)),
+-                                    Err(crate::callbacks::CallbackError::Python(err)) => {
+-                                        babeldoc_ir::known_wrong!(
+-                                            id = "H1-pool-b-silent",
+-                                            stage = "Translation",
+-                                            summary = "Catches fallback pool_b Python translator exceptions into TranslatorError passthrough without adding a ContentFilterHint or failing the stage",
+-                                            stage2_note = "Surface pool_b TranslatorError outcomes to callers/readers instead of silent source passthrough in M4",
+-                                        );
+-                                        Ok(PoolBOutcome::PythonError {
+-                                            page: job_for_task.page,
+-                                            paragraph: job_for_task.paragraph,
+-                                            message: err.to_string(),
+-                                        })
+-                                    }
+-                                    Err(crate::callbacks::CallbackError::Bridge(error)) => {
+-                                        Err(py_error(error))
++                                } else if state.can_repair() && let Some(engine) = engine {
 +                                    let parts = Python::attach(|py| {
 +                                        engine.bind(py).call_method1("document_repair_parts", (&state.prompt,))?
 +                                            .extract::<Vec<(String, Option<usize>)>>()
@@ -2471,21 +2766,35 @@ index 822cc61..f1b3f12 100644
 +                                            progress.report(1, None).map_err(ProgressError::into_python)?;
 +                                        }
 +                                        Err(error) => return Err(error),
-+                                    }
+                                     }
 +                                } else {
 +                                    failed.insert(
 +                                        (id.page, id.index),
 +                                        state
 +                                            .failure
-+                                            .unwrap_or_else(|| "译文占位符与原文不匹配".into()),
++                                            .map_or("译文占位符与原文不匹配", SingleFailure::message)
++                                            .into(),
 +                                    );
 +                                    progress
 +                                        .report(1, None)
 +                                        .map_err(ProgressError::into_python)?;
-+                                }
+                                 }
+-                            });
 +                            }
                          }
                      }
+-                }
+-                while let Some(joined) = b_tasks.join_next().await {
+-                    match joined.map_err(py_error)?? {
+-                        PoolBOutcome::Done(Some(output)) => outputs.push(output),
+-                        PoolBOutcome::Done(None) => {}
+-                        PoolBOutcome::PythonError {
+-                            page,
+-                            paragraph,
+-                            message,
+-                        } => {
+-                            pool_b_errors.insert((page, paragraph), message);
+-                        }
 +                    save(saved)?;
 +                    if let Some(engine) = engine
 +                        && let Some(reply) = cache_reply
@@ -2517,7 +2826,7 @@ index 822cc61..f1b3f12 100644
 +                            )?;
 +                            Ok(())
 +                        })?;
-+                    }
+                     }
                  }
 -                Ok::<_, PyErr>((outputs, pool_b_errors))
 +                Ok::<_, PyErr>((applied, failed, counters, (target, reductions, resizes)))
@@ -2592,7 +2901,7 @@ index 822cc61..f1b3f12 100644
      }
  
      let sf_pages = std::mem::take(document.pages_mut());
-@@ -1063,7 +1529,7 @@ pub fn process(
+@@ -1063,7 +1696,7 @@ pub fn process(
              let key = (page_idx, para_idx);
              if let Some(applied) = applied_by_id.remove(&key) {
                  out_paragraphs.push(materialize_applied_paragraph(src_para, applied));
@@ -2601,7 +2910,7 @@ index 822cc61..f1b3f12 100644
                  let outcome = build_passthrough_outcome(
                      src_para.content(),
                      PassthroughReason::Failed {
-@@ -1179,13 +1645,5 @@ pub fn process(
+@@ -1179,13 +1812,109 @@ pub fn process(
          std::fs::write(&tracking_path, result_tracking.to_json()).map_err(py_error)?;
      }
      let tr_doc = document.into_translation(tr_pages);
@@ -2615,7 +2924,110 @@ index 822cc61..f1b3f12 100644
 -    ))
 +    Ok((tr_doc, counters))
  }
--
+ 
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn single(pending: usize) -> Single {
++        Single {
++            input: ordinary_stage::TranslateInput {
++                text: String::new(),
++                placeholders: Vec::new(),
++                original_tokens: Vec::new(),
++            },
++            prompt: String::new(),
++            parts: BTreeMap::new(),
++            pending,
++            failure: None,
++            repaired: false,
++        }
++    }
++
++    #[test]
++    fn joins_fragments_in_source_order() {
++        let mut state = single(3);
++        assert!(!state.finish_part(vec![1], Ok("C".into())));
++        assert!(!state.finish_part(vec![0, 1], Ok("B".into())));
++        assert!(state.finish_part(vec![0, 0], Ok("A".into())));
++        assert_eq!(state.failure, None);
++        assert_eq!(state.parts.into_values().collect::<String>(), "ABC");
++    }
++
++    #[test]
++    fn invalid_fragment_allows_one_whole_paragraph_repair_in_either_order() {
++        for invalid_first in [true, false] {
++            let mut state = single(2);
++            let parts = [Ok("valid part".into()), Err(SingleFailure::Invalid)];
++            let order = if invalid_first { [1, 0] } else { [0, 1] };
++            for index in order {
++                state.finish_part(vec![index], parts[index].clone());
++            }
++            assert_eq!(state.pending, 0);
++            assert_eq!(state.failure, Some(SingleFailure::Invalid));
++            assert!(state.can_repair());
++            state.repaired = true;
++            assert!(!state.can_repair());
++        }
++    }
++
++    #[test]
++    fn exhausted_fragment_blocks_whole_paragraph_repair_even_when_success_finishes_last() {
++        for failure in [
++            SingleFailure::Transient,
++            SingleFailure::Throttled,
++            SingleFailure::Context,
++        ] {
++            let mut state = single(3);
++            assert!(!state.finish_part(vec![0], Err(failure)));
++            assert!(!state.finish_part(vec![1], Err(SingleFailure::Invalid)));
++            assert!(state.finish_part(vec![2], Ok("valid part".into())));
++            assert_eq!(state.failure, Some(failure));
++            assert!(!state.can_repair());
++        }
++    }
++
++    #[test]
++    fn waits_for_completion_deadline_or_cancellation() {
++        let runtime = tokio::runtime::Builder::new_current_thread()
++            .enable_time()
++            .build()
++            .unwrap();
++        runtime.block_on(async {
++            let flag = CancelFlag::default();
++            let mut requests = JoinSet::new();
++            requests.spawn(async { 42 });
++            assert_eq!(
++                wait_for_work(&mut requests, None, &flag)
++                    .await
++                    .unwrap()
++                    .unwrap(),
++                42
++            );
++            assert!(
++                wait_for_work(&mut requests, Some(Instant::now()), &flag)
++                    .await
++                    .is_none()
++            );
++
++            let trigger = flag.clone();
++            let cancel = tokio::spawn(async move {
++                tokio::task::yield_now().await;
++                trigger.cancel();
++            });
++            assert!(
++                tokio::time::timeout(
++                    Duration::from_secs(1),
++                    wait_for_work(&mut requests, None, &flag)
++                )
++                .await
++                .unwrap()
++                .is_none()
++            );
++            cancel.await.unwrap();
++        });
++    }
++}
 diff --git a/rust/py_bridge/src/translation/ordinary.rs b/rust/py_bridge/src/translation/ordinary.rs
 index b902725..5d4c350 100644
 --- a/rust/py_bridge/src/translation/ordinary.rs
