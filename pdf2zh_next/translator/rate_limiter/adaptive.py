@@ -15,7 +15,7 @@ from typing import NamedTuple
 
 logger = logging.getLogger(__name__)
 MAX_ADAPTIVE_REQUESTS = 32
-_INITIAL_CONCURRENCY = 8
+_INITIAL_CONCURRENCY = 4
 _MIN_GAIN = 1.03
 dispatch_reservation = ContextVar("translation_dispatch_reservation", default=None)
 _CONGESTION_ERRORS = frozenset({None, 408, 500, 502, 503, 504})

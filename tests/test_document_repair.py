@@ -155,13 +155,13 @@ def test_failed_batch_is_replayed_as_fallback_after_restart(tmp_path, monkeypatc
     tr.client.close()
 
 
-def test_one_timeout_with_successes_does_not_serialize():
+def test_isolated_timeouts_do_not_reduce_initial_concurrency():
     gate = AdaptiveLimiter(8)
-    for _ in range(10):
+    for wave in range(10):
         x, y = gate.acquire(), gate.acquire()
-        gate.release(x, status=None)
+        gate.release(x, status=None if wave % 5 == 0 else 200)
         gate.release(y, status=200)
-        assert gate.limit >= 2
+        assert gate.limit == 4
 
 
 def test_queue_delay_does_not_spend_retry_budget(monkeypatch):

@@ -125,8 +125,8 @@ def test_waiters_do_not_reserve_future_qps_slots():
     )
 
 
-def test_startup_saturates_eight_slots_without_a_probe(monkeypatch):
-    started = Barrier(8)
+def test_startup_saturates_four_slots_without_a_probe(monkeypatch):
+    started = Barrier(4)
     release = Event()
 
     def send(_client, request, **_kwargs):
@@ -137,13 +137,13 @@ def test_startup_saturates_eight_slots_without_a_probe(monkeypatch):
     monkeypatch.setattr(httpx.Client, "send", send)
     with (
         TranslationHTTPClient(AdaptiveLimiter()) as client,
-        ThreadPoolExecutor(8) as pool,
+        ThreadPoolExecutor(4) as pool,
     ):
-        assert client.admission.limit == 8
-        responses = [pool.submit(client.get, "https://test.invalid") for _ in range(8)]
+        assert client.admission.limit == 4
+        responses = [pool.submit(client.get, "https://test.invalid") for _ in range(4)]
         try:
             deadline = time.monotonic() + 2
-            while client.admission.snapshot()["in_flight"] < 8:
+            while client.admission.snapshot()["in_flight"] < 4:
                 assert time.monotonic() < deadline
                 time.sleep(0.005)
             assert client.admission.snapshot()["limit_changes"] == []
@@ -159,7 +159,7 @@ def test_cold_start_is_limited_by_known_rpm_and_tpm():
     tpm = AdaptiveLimiter(tokens_per_minute=200)
     assert all(tpm.try_reserve(100) is not None for _ in range(2))
     assert tpm.try_reserve(1) is None
-    assert rpm.limit == tpm.limit == 8
+    assert rpm.limit == tpm.limit == 4
 
 
 def _control_window(
@@ -188,18 +188,18 @@ def test_growth_uses_source_throughput_and_stops_after_two_flat_windows(monkeypa
     clock = _manual_clock(monkeypatch)
     limiter = AdaptiveLimiter()
     _control_window(limiter, clock, backlog=False)
-    assert limiter.limit == 8
+    assert limiter.limit == 4
     _control_window(limiter, clock)
-    assert limiter.limit == 10
+    assert limiter.limit == 5
     _control_window(limiter, clock, source=80)
-    assert limiter.limit == 10
+    assert limiter.limit == 5
     _control_window(limiter, clock, source=80)
-    assert limiter.limit == 8
+    assert limiter.limit == 4
     assert limiter.snapshot()["growth_paused"]
     _control_window(limiter, clock)
-    assert limiter.limit == 8
+    assert limiter.limit == 4
     _control_window(limiter, clock, source=110)
-    assert limiter.limit == 10
+    assert limiter.limit == 5
     assert not limiter.snapshot()["growth_paused"]
 
 
@@ -208,6 +208,9 @@ def test_recovery_grows_proportionally_and_exits_after_three_healthy_windows(
 ):
     clock = _manual_clock(monkeypatch)
     limiter = AdaptiveLimiter()
+    for expected in (5, 6, 8):
+        _control_window(limiter, clock)
+        assert limiter.limit == expected
     limiter.release(
         limiter.acquire(), status=429, retry_after=2, rate_limit_cause="concurrency"
     )
@@ -429,15 +432,15 @@ def test_adaptive_admission_backs_off_when_throughput_and_latency_both_worsen(
     clock = _manual_clock(monkeypatch)
     limiter = AdaptiveLimiter()
     _control_window(limiter, clock)
-    assert limiter.limit == 10
+    assert limiter.limit == 5
 
     _control_window(limiter, clock, last_delay=3)
-    assert limiter.limit == 10
+    assert limiter.limit == 5
     assert not limiter.snapshot()["recovering"]
     _control_window(limiter, clock, latency=2)
-    assert limiter.limit == 10
+    assert limiter.limit == 5
     _control_window(limiter, clock, latency=2)
-    assert limiter.limit == 7
+    assert limiter.limit == 3
     assert limiter.snapshot()["recovering"]
 
 
@@ -448,12 +451,12 @@ def test_adaptive_admission_backs_off_when_throughput_and_latency_both_worsen(
             {"code": "rate_limit_exceeded", "message": "Requests per minute"},
             {},
             "rpm",
-            8,
+            4,
         ),
-        ({}, {"x-ratelimit-remaining-tokens": "0"}, "tpm", 8),
-        ({"code": "concurrency_limit_exceeded"}, {}, "concurrency", 5),
-        ({"message": "Server overloaded"}, {}, "server", 8),
-        ({"message": "Try later"}, {}, "unknown", 5),
+        ({}, {"x-ratelimit-remaining-tokens": "0"}, "tpm", 4),
+        ({"code": "concurrency_limit_exceeded"}, {}, "concurrency", 2),
+        ({"message": "Server overloaded"}, {}, "server", 4),
+        ({"message": "Try later"}, {}, "unknown", 2),
     ],
 )
 def test_transport_classifies_rate_limits_and_obeys_retry_after(
@@ -499,7 +502,7 @@ def test_explicit_quota_reset_can_extend_retry_after(monkeypatch):
     assert gate.try_reserve(1) is None
     clock.now = 5
     assert gate.try_reserve(1) is not None
-    assert gate.limit == 8
+    assert gate.limit == 4
     assert not gate.snapshot()["recovering"]
     assert gate.try_reserve(99) is not None
     assert gate.try_reserve(1) is None
@@ -512,12 +515,12 @@ def test_repeated_server_errors_back_off_without_long_term_pacing(monkeypatch):
     gate = AdaptiveLimiter()
     for _ in range(2):
         gate.release(gate.acquire(), status=503)
-        assert gate.limit == 8
+        assert gate.limit == 4
     gate.release(gate.acquire(), status=503, retry_after=2)
-    assert gate.limit == 5
+    assert gate.limit == 2
     assert gate.try_reserve(1) is None
     clock.now = 2
-    assert all(gate.try_reserve(1) is not None for _ in range(5))
+    assert all(gate.try_reserve(1) is not None for _ in range(2))
 
 
 def test_transient_errors_are_retried(monkeypatch):
