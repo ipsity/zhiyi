@@ -95,6 +95,10 @@ def _paragraph_diagnostics(report_path: Path) -> dict:
                 result["placeholder_failures"] += int(
                     bool(output and str(output).strip())
                     and not bool(last.get("placeholder_full_match"))
+                    and not any(
+                        any(marker in error for marker in quality_markers)
+                        for error in errors
+                    )
                 )
                 result["paragraph_translation_errors"] += int(
                     any(error for error in errors)
