@@ -86,6 +86,10 @@ def test_adaptive_batch_resends_only_missing_ids(monkeypatch, tmp_path):
         f"译文 {index}" for index in range(4)
     ]
     assert translator.batch_sizing.target is not None
+    metrics = translator.admission.snapshot()
+    assert metrics["accepted_source_tokens"] == 80
+    assert metrics["effective_requests"] == 2
+    assert metrics["completion_tokens"] != metrics["accepted_source_tokens"]
 
 
 def test_truncated_completion_keeps_valid_batch_rows_but_rejects_single(

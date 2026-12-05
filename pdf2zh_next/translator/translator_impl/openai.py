@@ -1,6 +1,7 @@
 import json
 import logging
 import random
+import re
 import time
 from contextvars import ContextVar
 from email.utils import parsedate_to_datetime
@@ -75,6 +76,7 @@ class TranslationHTTPClient(httpx.Client):
                 else None,
                 defer_success=deferred,
                 quota_headers=response.headers if response is not None else None,
+                rate_limit_cause=_rate_limit_cause(response) if status == 429 else None,
                 reserved_tokens=reserved,
             )
             if deferred:
@@ -120,6 +122,37 @@ def _terminal_response(response: httpx.Response) -> str | None:
         except (AttributeError, ValueError):
             pass
     return messages.get(response.status_code)
+
+
+def _rate_limit_cause(response: httpx.Response) -> str:
+    try:
+        body = response.json()
+        error = body.get("error", body) if isinstance(body, dict) else {}
+    except ValueError:
+        error = {}
+    if isinstance(error, dict):
+        code = " ".join(str(error.get(key, "")) for key in ("code", "type", "param"))
+        detail = re.sub(
+            r"[^a-z0-9]+", " ", f"{code} {error.get('message', '')}".lower()
+        )
+        if re.search(r"\b(concurren\w*|simultaneous)\b", detail):
+            return "concurrency"
+        if re.search(r"\b(tpm|tokens? per minute|token rate limit)\b", detail):
+            return "tpm"
+        if re.search(r"\b(rpm|requests? per minute|request rate limit)\b", detail):
+            return "rpm"
+        if re.search(r"\b(overload\w*|server busy|service unavailable)\b", detail):
+            return "server"
+        if error.get("type") in ("requests", "tokens"):
+            return "rpm" if error["type"] == "requests" else "tpm"
+    if any(
+        response.headers.get(f"x-ratelimit-remaining-{name}", "").strip() == "0"
+        for name in ("tokens", "project-tokens")
+    ):
+        return "tpm"
+    if response.headers.get("x-ratelimit-remaining-requests", "").strip() == "0":
+        return "rpm"
+    return "unknown"
 
 
 def _completion_tokens(usage, text: str) -> tuple[int, bool]:
@@ -232,6 +265,16 @@ def _batch_request(prompt, prefix, group, count, weight, total, budgets):
         budgets[1], max(256, round(budgets[0] * weight / total))
     )
     return text, output_cap
+
+
+def _accepted_batch_source_tokens(prompt, reply, source_tokens):
+    try:
+        _, _, sizes, total, _ = _batch_groups(prompt, None)
+        rows = json.loads(batch_reply(prompt, reply))
+    except (IndexError, KeyError, ValueError, TypeError):
+        return 0
+    accepted = sum(sizes[row["id"]] for row in rows if row["output"] is not None)
+    return round((source_tokens or total) * accepted / total) if total else 0
 
 
 class OpenAITranslator(BaseTranslator):
@@ -351,6 +394,7 @@ class OpenAITranslator(BaseTranslator):
         batch: bool = False,
         batch_tokens=None,
         output_tokens=None,
+        source_tokens=0,
     ) -> str:
         standalone = _delivery.get() is False
         delivery_token = _delivery.set(None) if standalone else None
@@ -402,11 +446,18 @@ class OpenAITranslator(BaseTranslator):
                 getattr(response, "usage", None), message
             )
             if standalone:
+                accepted = float(bool(message) and not truncated)
+                useful = round(source_tokens * accepted)
+                if batch:
+                    useful = _accepted_batch_source_tokens(
+                        messages[-1]["content"], message, batch_tokens
+                    )
                 self.admission.record_result(
                     _delivery.get(),
                     tokens,
                     estimated=estimated,
-                    accepted=float(bool(message) and not truncated),
+                    accepted=accepted,
+                    source_tokens=useful,
                 )
             else:
                 _token_feedback.set((tokens, estimated))
@@ -478,7 +529,11 @@ class OpenAITranslator(BaseTranslator):
             and rate_limit_params.get("request_json_mode", False)
         ):
             options["response_format"] = {"type": "json_object"}
-        return self._call_with_retry(lambda: self._request(self.prompt(text), options))
+        return self._call_with_retry(
+            lambda: self._request(
+                self.prompt(text), options, source_tokens=estimate_tokens(text)
+            )
+        )
 
     def do_llm_translate(self, text, rate_limit_params: dict = None):
         if text is None:
@@ -508,6 +563,9 @@ class OpenAITranslator(BaseTranslator):
                 if batch
                 else None,
                 output_tokens=output_tokens,
+                source_tokens=0
+                if batch
+                else estimate_tokens(prompt.split(SINGLE_INPUT, 1)[-1]),
             )
 
         if self.checkpoint is None:
@@ -581,7 +639,11 @@ class OpenAITranslator(BaseTranslator):
             fraction = accepted_weight / weight
             tokens, estimated = _token_feedback.get()
             self.admission.record_result(
-                _delivery.get(), tokens, estimated=estimated, accepted=fraction
+                _delivery.get(),
+                tokens,
+                estimated=estimated,
+                accepted=fraction,
+                source_tokens=round(planned_input * accepted_weight / total),
             )
             if len(group) > 1:
                 self.batch_sizing.observe(
@@ -698,10 +760,18 @@ class OpenAITranslator(BaseTranslator):
         if self.checkpoint is None or text is None:
             return fetch(text, ignore_cache, rate_limit_params)
         batch = bool((rate_limit_params or {}).get("request_json_mode"))
+        planned_input = (rate_limit_params or {}).get("paragraph_token_count")
+        accepted_source = 0
 
         def fetch_reply(rejected):
+            nonlocal accepted_source
             try:
-                return fetch(text, ignore_cache or rejected, rate_limit_params)
+                reply = fetch(text, ignore_cache or rejected, rate_limit_params)
+                if batch and _delivery.get() is not None:
+                    accepted_source = _accepted_batch_source_tokens(
+                        text, reply, planned_input
+                    )
+                return reply
             except Exception as error:
                 if batch and _is_retryable(error):
                     # Replay the fallback plan without retrying a whole failed
@@ -721,7 +791,19 @@ class OpenAITranslator(BaseTranslator):
         def report(accepted):
             tokens, estimated = _token_feedback.get()
             admission.record_result(
-                _delivery.get(), tokens, estimated=estimated, accepted=accepted
+                _delivery.get(),
+                tokens,
+                estimated=estimated,
+                accepted=accepted,
+                source_tokens=accepted_source
+                if batch
+                else round(
+                    accepted
+                    * (
+                        planned_input
+                        or estimate_tokens(text.split(SINGLE_INPUT, 1)[-1])
+                    )
+                ),
             )
 
         try:

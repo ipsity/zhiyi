@@ -3,6 +3,7 @@
 import logging
 import re
 import time
+from collections import Counter
 from collections import deque
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -14,8 +15,8 @@ from typing import NamedTuple
 
 logger = logging.getLogger(__name__)
 MAX_ADAPTIVE_REQUESTS = 32
-_STARTUP_PROBE_INTERVAL = 0.75
-_STARTUP_PROBE_LIMIT = 8
+_INITIAL_CONCURRENCY = 8
+_MIN_GAIN = 1.03
 dispatch_reservation = ContextVar("translation_dispatch_reservation", default=None)
 _CONGESTION_ERRORS = frozenset({None, 408, 500, 502, 503, 504})
 
@@ -32,6 +33,22 @@ class DispatchReservation:
     pending: bool = True
 
 
+@dataclass(frozen=True)
+class _Window:
+    rate: float
+    p50: float
+    p95: float
+    limit: int
+
+
+@dataclass
+class _QuotaWindow:
+    remaining: int
+    resets_at: float
+    capacity: int
+    interval: float
+
+
 class AdaptiveLimiter:
     def __init__(
         self,
@@ -43,7 +60,7 @@ class AdaptiveLimiter:
     ) -> None:
         self._condition = Condition()
         self._maximum = maximum
-        self.limit = maximum if fixed else min(2, maximum)
+        self.limit = maximum if fixed else min(_INITIAL_CONCURRENCY, maximum)
         self._fixed = fixed
         self._stopped = Event()
         self._stop_reason = ""
@@ -51,9 +68,9 @@ class AdaptiveLimiter:
         self._active_tokens = 0
         self._reserved = 0
         self._reserved_tokens = 0
-        self._last_reservation = float("-inf")
         self._dispatch_admissions = 0
         self._quota_windows = {}
+        self._quota_cooldowns = {}
         self._minute_limits = (requests_per_minute, tokens_per_minute)
         self._minute_starts = deque()
         self._minute_tokens = 0
@@ -66,23 +83,26 @@ class AdaptiveLimiter:
         self._batch_requests = self._batch_input_tokens = 0
         self._generation = 0
         self._cooldown_until = 0.0
-        self._last_start = float("-inf")
         self._busy_since = None
         self._last_response = None
-        self._startup_probing = not fixed
-        self._spacing = 0.0
         self._samples: list[float] = []
-        self._reference: float | None = None
+        self._reference: _Window | None = None
         self._slow_windows = 0
+        self._flat_windows = 0
+        self._growth_paused = False
         self._limited_waves = 0
         self._recovering = False
+        self._recovery_windows = 0
         self._failures = 0
         self._recent_health = deque(maxlen=8)
         self._window_started = None
         self._window_ended = 0.0
+        self._window_latest = 0.0
         self._window_tokens = 0
-        self._reference_rate = None
-        self._growth_after = 0.0
+        self._window_successes = 0
+        self._window_backlog = 0
+        self._window_quota_limited = False
+        self._last_window = None
         self._queue = deque()
         self._first_request = None
         self._last_completion = None
@@ -96,6 +116,9 @@ class AdaptiveLimiter:
         self._server_errors = self._transport_errors = 0
         self._tokens = self._estimated_tokens = 0
         self._accepted_tokens = 0
+        self._source_tokens = 0
+        self._effective_requests = 0
+        self._rate_limit_causes = Counter()
 
     @property
     def maximum(self) -> int:
@@ -173,11 +196,9 @@ class AdaptiveLimiter:
             self._check_token_limit(tokens)
             if self._queue or self._ready_at(now, tokens) > now:
                 return None
-            self._probe_if_saturated()
             reservation = DispatchReservation(self, tokens)
             self._reserved += 1
             self._reserved_tokens += tokens
-            self._last_reservation = now
             return reservation
 
     def _drop_reservation(self, reservation) -> None:
@@ -195,33 +216,36 @@ class AdaptiveLimiter:
     def _check_token_limit(self, tokens):
         if self._minute_limits[1] and tokens > self._minute_limits[1]:
             raise ValueError("翻译请求预估 Token 超过配置的每分钟额度")
+        if any(
+            tokens > window.capacity
+            for resource, window in self._quota_windows.items()
+            if resource != "requests"
+        ):
+            raise ValueError("翻译请求预估 Token 超过服务商配额")
 
     def _ready_at(self, now: float, tokens: int):
-        last = max(self._last_start, self._last_reservation)
-        ready_at = max(
-            self._cooldown_until,
-            last + self._spacing,
-            self._quota_ready_at(now, tokens),
-        )
+        quota_ready = self._quota_ready_at(now, tokens)
+        if quota_ready > now:
+            self._window_quota_limited = True
         if self._active + self._reserved >= self.limit:
-            if not self._can_probe_startup():
-                return float("inf")
-            ready_at = max(ready_at, last + _STARTUP_PROBE_INTERVAL)
-        return ready_at
-
-    def _probe_if_saturated(self):
-        if self._active + self._reserved >= self.limit:
-            self._set_limit(self.limit + 1, "startup probe with queued work")
+            return float("inf")
+        return max(self._cooldown_until, quota_ready)
 
     def _quota_ready_at(self, now: float, tokens: int) -> float:
-        ready_at = now
-        for resource, (remaining, resets_at, capacity) in self._quota_windows.items():
+        ready_at = (
+            max(now, *self._quota_cooldowns.values()) if self._quota_cooldowns else now
+        )
+        for resource, window in self._quota_windows.items():
+            if now >= window.resets_at:
+                # Keep the known cap while the next response refreshes the window.
+                window.remaining = window.capacity
+                window.resets_at = now + window.interval
             cost = 1 if resource == "requests" else tokens
             reserved = (
                 self._reserved if resource == "requests" else self._reserved_tokens
             )
-            if now < resets_at and remaining - reserved < min(cost, capacity):
-                ready_at = max(ready_at, resets_at)
+            if window.remaining - reserved < cost:
+                ready_at = max(ready_at, window.resets_at)
         while self._minute_starts and self._minute_starts[0][0] <= now - 60:
             self._minute_tokens -= self._minute_starts.popleft()[1]
         rpm, tpm = self._minute_limits
@@ -260,10 +284,14 @@ class AdaptiveLimiter:
                 self._active if resource == "requests" else self._active_tokens
             )
             balance = min(capacity, remaining) - outstanding
-            if previous and now < previous[1]:
-                balance = min(previous[0], balance)
-                delay = min(delay, previous[1] - now)
-            self._quota_windows[resource] = (balance, now + delay, capacity)
+            interval = delay
+            if previous and now < previous.resets_at:
+                balance = min(previous.remaining, balance)
+                delay = min(delay, previous.resets_at - now)
+                interval = max(interval, previous.interval)
+            self._quota_windows[resource] = _QuotaWindow(
+                balance, now + delay, capacity, interval
+            )
 
     def record_dispatch(self, batch_wait: float) -> None:
         with self._condition:
@@ -273,11 +301,6 @@ class AdaptiveLimiter:
         with self._condition:
             self._batch_requests += 1
             self._batch_input_tokens += tokens
-
-    def _can_probe_startup(self) -> bool:
-        return self._startup_probing and self.limit < min(
-            _STARTUP_PROBE_LIMIT, self._maximum
-        )
 
     def _expire_tokens(self, now: float) -> None:
         while self._recent_tokens and self._recent_tokens[0][0] < now - 10:
@@ -330,6 +353,7 @@ class AdaptiveLimiter:
                 else None,
                 "failed_attempts": self._failures_total,
                 "http_429": self._rate_limits,
+                "rate_limit_causes": dict(self._rate_limit_causes),
                 "http_5xx": self._server_errors,
                 "transport_errors": self._transport_errors,
                 "retries": self._retries,
@@ -338,6 +362,16 @@ class AdaptiveLimiter:
                 "truncated_batches": self._batch_truncated,
                 "completion_tokens": self._tokens,
                 "accepted_completion_tokens": self._accepted_tokens,
+                "accepted_source_tokens": self._source_tokens,
+                "effective_requests": self._effective_requests,
+                "effective_source_tokens_per_second": round(
+                    self._source_tokens / elapsed, 2
+                )
+                if elapsed > 0
+                else 0,
+                "recovering": self._recovering,
+                "growth_paused": self._growth_paused,
+                "control_window": self._last_window,
                 "estimated_completion_tokens": self._estimated_tokens,
                 "tokens_per_second": round(self._tokens / elapsed, 2)
                 if elapsed > 0
@@ -407,7 +441,6 @@ class AdaptiveLimiter:
                     if delay > 0:
                         self._condition.wait(min(delay, retry_remaining, 60.0))
                         continue
-                    self._probe_if_saturated()
                     return self._begin(now, queued_at, tokens)
             finally:
                 self._waiting -= 1
@@ -422,14 +455,13 @@ class AdaptiveLimiter:
         if any(self._minute_limits):
             self._minute_starts.append((now, tokens))
             self._minute_tokens += tokens
-        for resource, (remaining, resets_at, capacity) in self._quota_windows.items():
+        for resource, window in self._quota_windows.items():
             cost = 1 if resource == "requests" else tokens
-            self._quota_windows[resource] = (remaining - cost, resets_at, capacity)
+            window.remaining -= cost
         self._attempts += 1
         if self._first_request is None:
             self._first_request = now
         self._peak = max(self._peak, self._active)
-        self._last_start = now
         self._admission_wait += now - queued_at
         return Admission(self._generation, now)
 
@@ -441,14 +473,11 @@ class AdaptiveLimiter:
         retry_after: float | None = None,
         defer_success: bool = False,
         quota_headers=None,
+        rate_limit_cause: str | None = None,
         reserved_tokens: int = 1,
     ):
         with self._condition:
-            saturated = (
-                self._waiting > 0
-                or self._dispatch_waiting > 0
-                or self._active >= self.limit
-            )
+            backlog = bool(self._waiting or self._dispatch_waiting)
             self._active -= 1
             self._active_tokens -= reserved_tokens
             if not self._active:
@@ -470,28 +499,19 @@ class AdaptiveLimiter:
                 self._last_response = now
             current = admission.generation == self._generation
             feedback = None
-            if status == 429 or status in _CONGESTION_ERRORS:
-                self._startup_probing = False
             if status == 429:
                 self._rate_limits += 1
-                if current:
-                    self._limited_waves += 1
-                    observed_interval = (self._reference or 0.1) / self.limit
-                    self._spacing = min(
-                        10.0, max(0.02, observed_interval, self._spacing * 2)
-                    )
-                    self._decrease("HTTP 429")
-                if current or retry_after is not None:
-                    pause = (
-                        max(0.25, retry_after)
-                        if retry_after is not None
-                        else 0.75 * 2 ** min(self._limited_waves - 1, 4)
-                    )
-                    self._cooldown_until = max(self._cooldown_until, now + pause)
+                cause = rate_limit_cause or "unknown"
+                self._rate_limit_causes[cause] += 1
+                if not self._stopped.is_set():
+                    self._apply_rate_limit(cause, now, retry_after, current)
             elif status in _CONGESTION_ERRORS:
                 if retry_after is not None:
                     self._cooldown_until = max(self._cooldown_until, now + retry_after)
-            if current and status in _CONGESTION_ERRORS:
+            server_error = status in _CONGESTION_ERRORS or (
+                status == 429 and rate_limit_cause == "server"
+            )
+            if current and server_error and not self._stopped.is_set():
                 self._failures += 1
                 self._recent_health.append(False)
                 repeated_errors = (
@@ -503,113 +523,203 @@ class AdaptiveLimiter:
                     self._failures = 0
                     if self.limit == 1:
                         self._cooldown_until = max(self._cooldown_until, now + 2)
+                elif not self._fixed:
+                    self._record_sample(admission.started, now, 0, backlog)
             elif status is not None and 200 <= status < 300:
                 self._failures = 0
                 if current:
                     self._recent_health.append(True)
                 if defer_success:
-                    feedback = (admission, now, saturated)
-                elif current and saturated and not self._fixed:
-                    self._record_success(admission.started, now, 1)
+                    feedback = (admission, now, backlog)
             self._condition.notify_all()
             return feedback
 
+    def _apply_rate_limit(self, cause, now, retry_after, current):
+        if cause in {"rpm", "tpm"}:
+            self._window_quota_limited = True
+            resources = (
+                ("requests",) if cause == "rpm" else ("tokens", "project-tokens")
+            )
+            reset = max(
+                (
+                    self._quota_windows[key].resets_at
+                    for key in resources
+                    if key in self._quota_windows
+                ),
+                default=now,
+            )
+            delay = (
+                retry_after
+                if retry_after is not None
+                else (0.75 if reset <= now else 0)
+            )
+            self._quota_cooldowns[cause] = max(
+                self._quota_cooldowns.get(cause, 0), now + delay
+            )
+            return
+
+        if current and cause != "server":
+            self._limited_waves += 1
+            reason = (
+                "provider concurrency limit"
+                if cause == "concurrency"
+                else "unclassified HTTP 429"
+            )
+            self._decrease(reason)
+        if current or retry_after is not None:
+            delay = (
+                retry_after
+                if retry_after is not None
+                else 0.75 * 2 ** min(max(0, self._limited_waves - 1), 4)
+            )
+            self._cooldown_until = max(self._cooldown_until, now + delay)
+
     def record_result(
-        self, feedback, tokens: int, *, estimated: bool = False, accepted: float = 1.0
+        self,
+        feedback,
+        tokens: int,
+        *,
+        estimated: bool = False,
+        accepted: float = 1.0,
+        source_tokens: int = 0,
     ):
         if feedback is None:
             return
-        admission, ended, saturated = feedback
+        admission, ended, backlog = feedback
         with self._condition:
             self._tokens += tokens
-            accepted_tokens = round(tokens * accepted)
-            self._accepted_tokens += accepted_tokens
+            self._accepted_tokens += round(tokens * accepted)
+            self._source_tokens += source_tokens
+            self._effective_requests += int(source_tokens > 0)
             if estimated:
                 self._estimated_tokens += tokens
             now = time.monotonic()
             self._expire_tokens(now)
             self._recent_tokens.append((now, tokens))
             if (
-                saturated
-                and admission.generation == self._generation
+                admission.generation == self._generation
                 and not self._fixed
+                and not self._stopped.is_set()
             ):
-                self._record_success(admission.started, ended, accepted_tokens)
+                self._record_sample(admission.started, ended, source_tokens, backlog)
                 self._condition.notify_all()
 
     def _decrease(self, reason: str) -> None:
+        if self._fixed:
+            return
         self._recovering = True
-        self._slow_windows = 0
-        self._growth_after = time.monotonic() + min(10.0, self._reference or 0.15)
-        minimum = 1 if reason == "HTTP 429" else min(2, self.limit)
-        self._resize(
-            self.limit if self._fixed else max(minimum, self.limit // 2), reason
-        )
+        self._recovery_windows = 0
+        self._slow_windows = self._flat_windows = 0
+        self._growth_paused = False
+        self._reference = None
+        self._resize(max(1, self.limit * 7 // 10), reason)
 
-    def _record_success(self, started: float, ended: float, tokens: int) -> None:
-        self._window_started = (
-            min(started, self._window_started)
-            if self._window_started is not None
-            else started
-        )
+    def _record_sample(
+        self, started: float, ended: float, tokens: int, backlog: bool
+    ) -> None:
+        if not self._samples:
+            self._window_started = max(started, self._window_ended)
+        self._window_latest = max(self._window_latest, ended)
         self._window_tokens += tokens
-        self._window_ended = max(ended, self._window_ended)
+        self._window_successes += int(tokens > 0)
+        self._window_backlog += int(backlog)
         self._samples.append(ended - started)
-        if len(self._samples) < min(self.limit, 8):
+        size = len(self._samples)
+        if size < min(max(self.limit, 4), 16):
             return
 
-        self._startup_probing = False
-        observed = median(self._samples)
-        rate = self._window_tokens / max(
-            0.001, self._window_ended - self._window_started
+        latencies = sorted(self._samples)
+        p50 = median(latencies)
+        span = self._window_latest - self._window_started
+        if span < p50 / 2:
+            return
+        profile = _Window(
+            self._window_tokens / max(0.001, span),
+            p50,
+            latencies[ceil(size * 0.95) - 1],
+            self.limit,
         )
-        self._window_started = None
-        self._window_ended = 0.0
-        self._window_tokens = 0
-        self._samples.clear()
-        if self._reference is None or self.limit <= 2:
-            self._reference = observed
-            self._reference_rate = rate
-        elif observed > self._reference * 1.75 and rate < self._reference_rate * 0.85:
-            self._slow_windows += 1
-            if self._slow_windows >= 2:
-                self._decrease("slower replies and lower token throughput")
+        backlog_fraction = self._window_backlog / size
+        healthy = self._window_successes * 4 >= size * 3
+        quota_limited = self._window_quota_limited
+        self._last_window = {
+            "source_tokens_per_second": round(profile.rate, 2),
+            "p50_ms": round(profile.p50 * 1000),
+            "p95_ms": round(profile.p95 * 1000),
+            "effective_requests": self._window_successes,
+            "requests": size,
+            "backlog_fraction": backlog_fraction,
+            "quota_limited": quota_limited,
+        }
+        self._clear_window(self._window_latest)
+        if quota_limited or backlog_fraction < 0.75:
+            self._slow_windows = self._flat_windows = self._recovery_windows = 0
             return
-        else:
-            if (
-                rate <= self._reference_rate * 1.05
-                and observed > self._reference * 1.15
-            ):
-                self._growth_after = max(
-                    self._growth_after, ended + min(10, observed * 2)
-                )
-            self._reference = min(observed, self._reference * 1.04)
-            self._reference_rate = 0.75 * self._reference_rate + 0.25 * rate
 
+        reference = self._reference
+        slowing = (
+            reference is not None
+            and profile.rate < reference.rate * 0.9
+            and profile.p50 > reference.p50 * 1.25
+            and profile.p95 > reference.p95 * 1.35
+        )
+        if slowing:
+            self._slow_windows += 1
+            self._flat_windows = self._recovery_windows = 0
+            if self._slow_windows >= 2:
+                self._decrease("lower source throughput with higher P50 and P95")
+            return
         self._slow_windows = 0
+
+        if not healthy:
+            self._flat_windows = self._recovery_windows = 0
+            return
+
         self._limited_waves = 0
-        # Recover the sending rate more slowly than the number of in-flight
-        # requests after a provider limit, so a short success burst cannot undo it.
-        self._spacing *= 0.9
-        if (
-            rate > 0
-            and (self._waiting or self._dispatch_waiting)
-            and self.limit < self._maximum
-            and ended >= self._growth_after
-        ):
-            step = 1 if self._recovering else max(1, self.limit // 2)
+        if self._recovering:
+            self._recovery_windows += 1
+            if self._recovery_windows >= 3:
+                self._recovering = False
+                self._recovery_windows = 0
+            self._reference = profile
+            self._increase("healthy recovery window")
+            return
+
+        if reference is None or profile.rate >= reference.rate * _MIN_GAIN:
+            self._reference = profile
+            self._flat_windows = 0
+            self._growth_paused = False
+            self._increase("higher useful source throughput")
+        elif not self._growth_paused:
+            self._flat_windows += 1
+            if self._flat_windows >= 2:
+                self._growth_paused = True
+                if self.limit > reference.limit:
+                    self._resize(
+                        reference.limit, "probe gained less than 3% in two windows"
+                    )
+
+    def _increase(self, reason: str) -> None:
+        if self.limit < self._maximum:
             self._resize(
-                min(self._maximum, self.limit + step), "healthy saturated window"
+                min(self._maximum, self.limit + max(1, round(self.limit / 4))), reason
             )
+
+    def _clear_window(self, ended=0.0):
+        self._samples.clear()
+        self._window_started = None
+        self._window_ended = ended
+        self._window_latest = ended
+        self._window_tokens = 0
+        self._window_successes = self._window_backlog = 0
+        self._window_quota_limited = False
 
     def _resize(self, limit: int, reason: str) -> None:
         self._set_limit(limit, reason)
         self._generation += 1
-        self._samples.clear()
-        self._window_tokens = 0
-        self._window_started = None
-        self._window_ended = 0.0
+        self._clear_window()
         self._recent_health.clear()
+        self._failures = 0
 
     def _set_limit(self, limit: int, reason: str) -> None:
         previous = self.limit
