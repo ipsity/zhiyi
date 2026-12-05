@@ -14,6 +14,7 @@ from app.services.translation_service import TranslationService
 from openai import AsyncOpenAI
 from pdf2zh_next.translator.document_checkpoint import DocumentCheckpoint
 from pdf2zh_next.translator.document_dispatch import DocumentDispatch
+from pdf2zh_next.translator.model_budget import BatchSizing
 from pdf2zh_next.translator.model_budget import ModelBudget
 from pdf2zh_next.translator.model_budget import split_single_prompt
 from pdf2zh_next.translator.rate_limiter.adaptive import AdaptiveLimiter
@@ -114,6 +115,40 @@ def test_batch_truncation_widens_only_within_the_planned_ceiling():
     gate.record_batch_request(700)
     gate.count_truncation(batch=True)
     assert gate.batch_output_limit(800, 1100) == 1100
+
+
+def test_batch_size_backs_off_and_recovers_from_useful_results():
+    sizing = BatchSizing()
+    sizing.observe(900, 600, 1.0, 0.5, truncated=True)
+    assert sizing.target == 600
+    for _ in range(4):
+        sizing.observe(575, 600, 1.0, 1, truncated=False)
+    assert sizing.target == 750
+
+    almost_complete = BatchSizing()
+    almost_complete.observe(1000, 900, 1.0, 0.95, truncated=True)
+    assert almost_complete.target is None
+    almost_complete.observe(1000, 900, 1.0, 0.95, truncated=True)
+    assert almost_complete.target == 900
+
+
+def test_dispatch_reservations_account_for_full_token_cost():
+    from pdf2zh_next.translator.rate_limiter.adaptive import dispatch_reservation
+
+    gate = AdaptiveLimiter(8, fixed=True, tokens_per_minute=100)
+    first = gate.try_reserve(80)
+    assert first is not None
+    assert gate.try_reserve(30) is None
+    token = dispatch_reservation.set(first)
+    try:
+        request = gate.acquire(80)
+        gate.release(request, status=200, reserved_tokens=80)
+    finally:
+        dispatch_reservation.reset(token)
+        gate.discard_reservation(first)
+    assert gate.try_reserve(30) is None
+    assert gate.try_reserve(20) is not None
+    assert gate.snapshot()["attempts"] == gate.snapshot()["dispatch_admissions"] == 1
 
 
 def test_dispatch_priority_and_cancel_do_not_leave_queued_callbacks():

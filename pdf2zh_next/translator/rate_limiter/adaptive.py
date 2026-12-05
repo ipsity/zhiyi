@@ -4,6 +4,8 @@ import logging
 import re
 import time
 from collections import deque
+from contextvars import ContextVar
+from dataclasses import dataclass
 from math import ceil
 from statistics import median
 from threading import Condition
@@ -12,14 +14,22 @@ from typing import NamedTuple
 
 logger = logging.getLogger(__name__)
 MAX_ADAPTIVE_REQUESTS = 32
-_STARTUP_PROBE_INTERVAL = 2.0
-_STARTUP_PROBE_LIMIT = 4
+_STARTUP_PROBE_INTERVAL = 0.75
+_STARTUP_PROBE_LIMIT = 8
+dispatch_reservation = ContextVar("translation_dispatch_reservation", default=None)
 _CONGESTION_ERRORS = frozenset({None, 408, 500, 502, 503, 504})
 
 
 class Admission(NamedTuple):
     generation: int
     started: float
+
+
+@dataclass
+class DispatchReservation:
+    limiter: "AdaptiveLimiter"
+    tokens: int
+    pending: bool = True
 
 
 class AdaptiveLimiter:
@@ -39,6 +49,10 @@ class AdaptiveLimiter:
         self._stop_reason = ""
         self._active = 0
         self._active_tokens = 0
+        self._reserved = 0
+        self._reserved_tokens = 0
+        self._last_reservation = float("-inf")
+        self._dispatch_admissions = 0
         self._quota_windows = {}
         self._minute_limits = (requests_per_minute, tokens_per_minute)
         self._minute_starts = deque()
@@ -87,6 +101,17 @@ class AdaptiveLimiter:
     def maximum(self) -> int:
         return self._maximum
 
+    @property
+    def condition(self):
+        return self._condition
+
+    def reservation_delay(self, tokens):
+        now = time.monotonic()
+        if self._queue:
+            return None
+        ready = self._ready_at(now, tokens)
+        return max(0.001, ready - now) if ready != float("inf") else None
+
     def stop(self, reason: str) -> None:
         with self._condition:
             if not self._stopped.is_set():
@@ -131,8 +156,7 @@ class AdaptiveLimiter:
                 return ceiling
             return initial
 
-    def dispatch_limit(self, waiting: int, running: int = 0) -> int:
-        """Feed the existing executor only while this controller can use it."""
+    def dispatch_state(self, waiting: int, running: int) -> None:
         with self._condition:
             self._workers = running
             self._peak_workers = max(self._peak_workers, running)
@@ -141,30 +165,74 @@ class AdaptiveLimiter:
                 self.raise_if_stopped()
             self._dispatch_waiting = waiting
             self._peak_dispatch_waiting = max(self._peak_dispatch_waiting, waiting)
+
+    def try_reserve(self, tokens: int):
+        with self._condition:
+            self.raise_if_stopped()
             now = time.monotonic()
-            if now < max(self._cooldown_until, self._quota_ready_at(now, 1)):
-                return 0
-            if waiting and self._active >= self.limit and self._can_probe_startup():
-                if now >= self._last_start + max(
-                    _STARTUP_PROBE_INTERVAL, self._spacing
-                ):
-                    self._set_limit(self.limit + 1, "startup probe with queued work")
-            return self.limit
+            self._check_token_limit(tokens)
+            if self._queue or self._ready_at(now, tokens) > now:
+                return None
+            self._probe_if_saturated()
+            reservation = DispatchReservation(self, tokens)
+            self._reserved += 1
+            self._reserved_tokens += tokens
+            self._last_reservation = now
+            return reservation
+
+    def _drop_reservation(self, reservation) -> None:
+        if reservation.pending:
+            reservation.pending = False
+            self._reserved -= 1
+            self._reserved_tokens -= reservation.tokens
+            self._condition.notify_all()
+
+    def discard_reservation(self, reservation) -> None:
+        if reservation is not None:
+            with self._condition:
+                self._drop_reservation(reservation)
+
+    def _check_token_limit(self, tokens):
+        if self._minute_limits[1] and tokens > self._minute_limits[1]:
+            raise ValueError("翻译请求预估 Token 超过配置的每分钟额度")
+
+    def _ready_at(self, now: float, tokens: int):
+        last = max(self._last_start, self._last_reservation)
+        ready_at = max(
+            self._cooldown_until,
+            last + self._spacing,
+            self._quota_ready_at(now, tokens),
+        )
+        if self._active + self._reserved >= self.limit:
+            if not self._can_probe_startup():
+                return float("inf")
+            ready_at = max(ready_at, last + _STARTUP_PROBE_INTERVAL)
+        return ready_at
+
+    def _probe_if_saturated(self):
+        if self._active + self._reserved >= self.limit:
+            self._set_limit(self.limit + 1, "startup probe with queued work")
 
     def _quota_ready_at(self, now: float, tokens: int) -> float:
         ready_at = now
         for resource, (remaining, resets_at, capacity) in self._quota_windows.items():
             cost = 1 if resource == "requests" else tokens
-            if now < resets_at and remaining < min(cost, capacity):
+            reserved = (
+                self._reserved if resource == "requests" else self._reserved_tokens
+            )
+            if now < resets_at and remaining - reserved < min(cost, capacity):
                 ready_at = max(ready_at, resets_at)
         while self._minute_starts and self._minute_starts[0][0] <= now - 60:
             self._minute_tokens -= self._minute_starts.popleft()[1]
         rpm, tpm = self._minute_limits
-        if self._minute_starts and (
-            (rpm and len(self._minute_starts) >= rpm)
-            or (tpm and self._minute_tokens + tokens > tpm)
+        if (rpm and len(self._minute_starts) + self._reserved >= rpm) or (
+            tpm and self._minute_tokens + self._reserved_tokens + tokens > tpm
         ):
-            ready_at = max(ready_at, self._minute_starts[0][0] + 60)
+            ready_at = (
+                max(ready_at, self._minute_starts[0][0] + 60)
+                if self._minute_starts
+                else float("inf")
+            )
         return ready_at
 
     def _observe_quota(self, headers, now: float) -> None:
@@ -249,7 +317,10 @@ class AdaptiveLimiter:
                 "http_network_seconds": round(self._network_time, 3),
                 "retry_wait_seconds": round(self._retry_wait, 3),
                 "fallback_seconds": round(self._fallback_time, 3),
-                "quota_wait_seconds": round(self._quota_ready_at(now, 1) - now, 3),
+                "quota_wait_seconds": round(
+                    min(60, self._quota_ready_at(now, 1) - now), 3
+                ),
+                "dispatch_admissions": self._dispatch_admissions,
                 "batch_requests": self._batch_requests,
                 "batch_input_tokens": self._batch_input_tokens,
                 "average_batch_input_tokens": round(
@@ -297,8 +368,20 @@ class AdaptiveLimiter:
         queued_at = time.monotonic()
         with self._condition:
             self.raise_if_stopped()
-            if self._minute_limits[1] and tokens > self._minute_limits[1]:
-                raise ValueError("翻译请求预估 Token 超过配置的每分钟额度")
+            self._check_token_limit(tokens)
+            reservation = dispatch_reservation.get()
+            if reservation and reservation.limiter is self and reservation.pending:
+                self._drop_reservation(reservation)
+                if (
+                    tokens <= reservation.tokens
+                    and queued_at
+                    >= max(
+                        self._cooldown_until, self._quota_ready_at(queued_at, tokens)
+                    )
+                    and self._active < self.limit
+                ):
+                    self._dispatch_admissions += 1
+                    return self._begin(queued_at, queued_at, tokens)
             self._waiting += 1
             ticket = object()
             self._queue.append(ticket)
@@ -320,57 +403,35 @@ class AdaptiveLimiter:
                         self._condition.wait(retry_remaining)
                         continue
                     now = time.monotonic()
-                    ready_at = max(
-                        self._cooldown_until,
-                        self._last_start + self._spacing,
-                        self._quota_ready_at(now, tokens),
-                    )
-                    probing = self._active >= self.limit
-                    if probing:
-                        if not self._can_probe_startup():
-                            self._condition.wait(retry_remaining)
-                            continue
-                        ready_at = max(
-                            ready_at, self._last_start + _STARTUP_PROBE_INTERVAL
-                        )
-                    delay = ready_at - now
+                    delay = self._ready_at(now, tokens) - now
                     if delay > 0:
                         self._condition.wait(min(delay, retry_remaining, 60.0))
                         continue
-                    if probing:
-                        # Keep feedback from the original requests in this window.
-                        self._set_limit(
-                            self.limit + 1, "startup probe with queued work"
-                        )
-                    if not self._active:
-                        self._busy_since = now
-                    self._active += 1
-                    self._active_tokens += tokens
-                    if any(self._minute_limits):
-                        self._minute_starts.append((now, tokens))
-                        self._minute_tokens += tokens
-                    for resource, (
-                        remaining,
-                        resets_at,
-                        capacity,
-                    ) in self._quota_windows.items():
-                        cost = 1 if resource == "requests" else tokens
-                        self._quota_windows[resource] = (
-                            remaining - cost,
-                            resets_at,
-                            capacity,
-                        )
-                    self._attempts += 1
-                    if self._first_request is None:
-                        self._first_request = now
-                    self._peak = max(self._peak, self._active)
-                    self._last_start = now
-                    self._admission_wait += now - queued_at
-                    return Admission(self._generation, now)
+                    self._probe_if_saturated()
+                    return self._begin(now, queued_at, tokens)
             finally:
                 self._waiting -= 1
                 self._queue.remove(ticket)
                 self._condition.notify_all()
+
+    def _begin(self, now, queued_at, tokens):
+        if not self._active:
+            self._busy_since = now
+        self._active += 1
+        self._active_tokens += tokens
+        if any(self._minute_limits):
+            self._minute_starts.append((now, tokens))
+            self._minute_tokens += tokens
+        for resource, (remaining, resets_at, capacity) in self._quota_windows.items():
+            cost = 1 if resource == "requests" else tokens
+            self._quota_windows[resource] = (remaining - cost, resets_at, capacity)
+        self._attempts += 1
+        if self._first_request is None:
+            self._first_request = now
+        self._peak = max(self._peak, self._active)
+        self._last_start = now
+        self._admission_wait += now - queued_at
+        return Admission(self._generation, now)
 
     def release(
         self,

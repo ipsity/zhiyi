@@ -45,9 +45,14 @@ def _shared_document_run_context(config):
         # Rust retains these dispatcher objects. Replace their executor endpoints
         # before either can submit a translation callback.
         context.dispatcher_b.pool.shutdown()
-        dispatch = DocumentDispatch(context.dispatcher_a.pool, admission)
+        dispatch = DocumentDispatch(
+            context.dispatcher_a.pool,
+            admission,
+            getattr(config.translator, "dispatch_tokens", None),
+        )
         context.dispatcher_a.pool = DispatchLane(dispatch, 0)
         context.dispatcher_b.pool = DispatchLane(dispatch, 1)
+        config._zhiyi_single_admission = True
     return context
 
 
@@ -223,6 +228,8 @@ def _translate_wrapper(
                         config, "_zhiyi_batch_policy", None
                     )
                     metrics["batch_plan"] = getattr(config, "_zhiyi_batch_stats", None)
+                    if sizing := getattr(config.translator, "batch_sizing", None):
+                        metrics["batch_feedback"] = sizing.snapshot()
                 return metrics
 
             async def report_activity():
@@ -746,7 +753,15 @@ def create_babeldoc_config(settings: SettingsModel, file: Path) -> BabelDOCConfi
         checkpoint = getattr(translator, "checkpoint", None)
         marker = getattr(_rust_il, "ZHIYI_PAGE_BATCHING", 0)
         if checkpoint is not None and marker >= 7:
-            policy = checkpoint.batch_policy(translator.model_budget.batch_policy())
+            preferred = translator.model_budget.batch_policy()
+            if marker == 7:
+                preferred.update(
+                    version=3,
+                    limits=(800, 1200, translator.model_budget.context_tokens),
+                )
+            policy = checkpoint.batch_policy(preferred)
+            if policy["version"] >= 4 and marker < 8:
+                raise RuntimeError("此翻译任务需要新版知译 BabelDOC 引擎才能安全继续。")
             babeldoc_config._zhiyi_batch_limits = policy["limits"]
             babeldoc_config._zhiyi_batch_policy = policy
             logger.info("Desktop batch policy %s", policy)
@@ -754,9 +769,13 @@ def create_babeldoc_config(settings: SettingsModel, file: Path) -> BabelDOCConfi
             babeldoc_config._zhiyi_batch_limits = checkpoint.batch_limits(
                 _DESKTOP_BATCH_LIMITS
             )
-            logger.warning("BabelDOC patch level %s uses the older desktop batch planner", marker)
+            logger.warning(
+                "BabelDOC patch level %s uses the older desktop batch planner", marker
+            )
         elif checkpoint is not None:
-            logger.warning("BabelDOC patch level %s has no desktop batch planner", marker)
+            logger.warning(
+                "BabelDOC patch level %s has no desktop batch planner", marker
+            )
     return babeldoc_config
 
 

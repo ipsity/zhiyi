@@ -151,6 +151,16 @@ class DocumentCheckpoint:
     def key(prompt):
         return sha256(prompt.encode()).hexdigest()
 
+    def has_reply(self, prompt):
+        with closing(self.connect()) as db:
+            return (
+                db.execute(
+                    "SELECT 1 FROM replies WHERE key=? AND value IS NOT NULL",
+                    (self.key(prompt),),
+                ).fetchone()
+                is not None
+            )
+
     def translate(self, prompt, batch, fetch, report_fraction):
         key = self.key(prompt)
         with closing(self.connect()) as db:

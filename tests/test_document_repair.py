@@ -37,6 +37,57 @@ def test_truncated_batch_keeps_only_complete_rows():
     ]
 
 
+def test_adaptive_batch_resends_only_missing_ids(monkeypatch, tmp_path):
+    translator = _make_translator(
+        adaptive=True, checkpoint=tmp_path / "adaptive.sqlite"
+    )
+    sent = []
+    marker = "## Here is the input:\n\n"
+
+    def send(_client, request, **_kwargs):
+        prompt = json.loads(request.content)["messages"][-1]["content"]
+        ids = [item["id"] for item in json.loads(prompt.split(marker, 1)[1])]
+        sent.append(ids)
+        complete = ids if len(sent) > 1 else ids[:2]
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop" if len(sent) > 1 else "length",
+                        "message": {
+                            "content": json.dumps(
+                                [
+                                    {"id": index, "output": f"译文 {index}"}
+                                    for index in complete
+                                ]
+                            )
+                        },
+                    }
+                ]
+            },
+        )
+
+    monkeypatch.setattr(httpx.Client, "send", send)
+    with translator.client:
+        reply = translator.llm_translate(
+            batch(4),
+            True,
+            {
+                "request_json_mode": True,
+                "adaptive_batch": True,
+                "paragraph_token_count": 80,
+                "output_token_budget": (400, 800),
+            },
+        )
+    assert sent == [[0, 1, 2, 3], [2, 3]]
+    assert [row["output"] for row in json.loads(reply)] == [
+        f"译文 {index}" for index in range(4)
+    ]
+    assert translator.batch_sizing.target is not None
+
+
 def test_truncated_completion_keeps_valid_batch_rows_but_rejects_single(
     monkeypatch, tmp_path
 ):

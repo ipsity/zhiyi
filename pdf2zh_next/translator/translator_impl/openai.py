@@ -1,3 +1,4 @@
+import json
 import logging
 import random
 import time
@@ -14,6 +15,8 @@ from pdf2zh_next.translator.base_rate_limiter import BaseRateLimiter
 from pdf2zh_next.translator.base_translator import BaseTranslator
 from pdf2zh_next.translator.document_checkpoint import DocumentCheckpoint
 from pdf2zh_next.translator.document_checkpoint import batch_reply
+from pdf2zh_next.translator.model_budget import SINGLE_INPUT
+from pdf2zh_next.translator.model_budget import BatchSizing
 from pdf2zh_next.translator.model_budget import ModelBudget
 from pdf2zh_next.translator.model_budget import estimate_tokens
 from pdf2zh_next.translator.model_budget import optional_limit
@@ -28,6 +31,7 @@ _network_seconds = ContextVar("translation_network_seconds", default=0.0)
 _batch_input_tokens = ContextVar("translation_batch_input_tokens", default=None)
 _quota_tokens = ContextVar("translation_quota_tokens", default=1)
 _retry_deadline = ContextVar("translation_retry_deadline", default=None)
+_batch_truncated = ContextVar("translation_batch_truncated", default=False)
 # False selects transport-level feedback; a desktop call supplies its usable
 # item count once the batch response has been decoded.
 _delivery = ContextVar("translation_delivery", default=False)
@@ -193,6 +197,43 @@ class TruncatedTranslationError(ValueError):
     pass
 
 
+def _request_tokens(messages, output_tokens):
+    return sum(estimate_tokens(message["content"]) for message in messages) + (
+        output_tokens or 256
+    )
+
+
+def _batch_groups(prompt, target):
+    prefix, separator, payload = prompt.partition("## Here is the input:\n\n")
+    items = json.loads(payload)
+    sizes = {item["id"]: max(1, estimate_tokens(item["input"])) for item in items}
+    total = sum(sizes.values())
+    target = target or total
+    groups, group, used = [], [], 0
+    for item in items:
+        size = sizes[item["id"]]
+        if group and used + size > target:
+            groups.append(group)
+            group, used = [], 0
+        group.append(item)
+        used += size
+    if group:
+        groups.append(group)
+    return prefix + separator, items, sizes, total, groups
+
+
+def _batch_request(prompt, prefix, group, count, weight, total, budgets):
+    text = (
+        prompt
+        if len(group) == count
+        else prefix + json.dumps(group, ensure_ascii=False)
+    )
+    output_cap = budgets and min(
+        budgets[1], max(256, round(budgets[0] * weight / total))
+    )
+    return text, output_cap
+
+
 class OpenAITranslator(BaseTranslator):
     # https://github.com/openai/openai-python
     name = "openai"
@@ -224,6 +265,7 @@ class OpenAITranslator(BaseTranslator):
         )
         detected = getattr(settings, "_checked_output_option", ())
         self._output_option = detected[0] if detected else "max_completion_tokens"
+        self.batch_sizing = BatchSizing()
         self.checkpoint = (
             DocumentCheckpoint(settings._document_checkpoint)
             if settings._document_checkpoint
@@ -313,10 +355,7 @@ class OpenAITranslator(BaseTranslator):
         standalone = _delivery.get() is False
         delivery_token = _delivery.set(None) if standalone else None
         batch_token = _batch_input_tokens.set(batch_tokens)
-        quota_token = _quota_tokens.set(
-            sum(estimate_tokens(message["content"]) for message in messages)
-            + (output_tokens or 256)
-        )
+        quota_token = _quota_tokens.set(_request_tokens(messages, output_tokens))
         try:
             while True:
                 output_option = self._output_option
@@ -357,6 +396,8 @@ class OpenAITranslator(BaseTranslator):
             truncated = getattr(choice, "finish_reason", None) == "length"
             if truncated:
                 self.admission.count_truncation(batch=batch)
+            if batch:
+                _batch_truncated.set(truncated)
             tokens, estimated = _completion_tokens(
                 getattr(response, "usage", None), message
             )
@@ -472,6 +513,10 @@ class OpenAITranslator(BaseTranslator):
         if self.checkpoint is None:
             return self._call_with_retry(send)
         if batch:
+            if rate_limit_params.get("adaptive_batch"):
+                return self._translate_batch(
+                    text, options, budgets, rate_limit_params["paragraph_token_count"]
+                )
             # Retry a quick transient failure once. If a whole batch has already
             # taken a long time, let BabelDOC retry its individual paragraphs.
             return self._call_with_retry(send, attempts=2, network_budget=20)
@@ -491,11 +536,124 @@ class OpenAITranslator(BaseTranslator):
         finally:
             self.admission.record_fallback_time(perf_counter() - started)
 
+    def _translate_batch(self, prompt, options, budgets, planned_input):
+        prefix, items, sizes, total, groups = _batch_groups(
+            prompt, self.batch_sizing.target
+        )
+        self.batch_sizing.record_split("adaptive_size", max(0, len(groups) - 1))
+        outputs = {}
+
+        def translate(group, recover):
+            weight = sum(sizes[item["id"]] for item in group)
+            text, quota = _batch_request(
+                prompt, prefix, group, len(items), weight, total, budgets
+            )
+            _delivery.set(None)
+            _token_feedback.set((0, False))
+            _batch_truncated.set(False)
+            try:
+                response = self._call_with_retry(
+                    lambda: self._request(
+                        [{"role": "user", "content": text}],
+                        options,
+                        batch=True,
+                        output_tokens=quota,
+                        batch_tokens=round(planned_input * weight / total),
+                    ),
+                    attempts=2,
+                    network_budget=20,
+                )
+            except openai.APITimeoutError:
+                response = "[]"
+            except openai.BadRequestError as error:
+                if str(error.code or "").lower() not in {
+                    "context_length_exceeded",
+                    "context_window_exceeded",
+                }:
+                    raise
+                response = "[]"
+            rows = json.loads(batch_reply(text, response))
+            accepted_weight = 0
+            for row in rows:
+                if row["output"] is not None:
+                    outputs[row["id"]] = row["output"]
+                    accepted_weight += sizes[row["id"]]
+            fraction = accepted_weight / weight
+            tokens, estimated = _token_feedback.get()
+            self.admission.record_result(
+                _delivery.get(), tokens, estimated=estimated, accepted=fraction
+            )
+            if len(group) > 1:
+                self.batch_sizing.observe(
+                    weight,
+                    tokens * fraction,
+                    _network_seconds.get(),
+                    fraction,
+                    truncated=_batch_truncated.get(),
+                )
+            if recover:
+                missing = [item for item in group if item["id"] not in outputs]
+                if len(missing) > 1:
+                    self.batch_sizing.record_split("missing_items_retry")
+                    # Retry only missing IDs. Reduce a completely failed request
+                    # before sending it back to the same model.
+                    if len(missing) == len(group):
+                        half = len(missing) // 2
+                        translate(missing[:half], False)
+                        translate(missing[half:], False)
+                    else:
+                        translate(missing, False)
+
+        try:
+            for group in groups:
+                translate(group, True)
+        except openai.APIError as error:
+            if not outputs or not _is_retryable(error):
+                raise
+        finally:
+            # The outer checkpoint stores the canonical reply. Each actual HTTP
+            # request above has already contributed its useful-token feedback.
+            _delivery.set(None)
+            _token_feedback.set((0, False))
+        return json.dumps(
+            [{"id": item["id"], "output": outputs.get(item["id"])} for item in items],
+            ensure_ascii=False,
+        )
+
+    def dispatch_tokens(self, method, args, kwargs):
+        if method != "llm_translate" or not args or args[0] is None:
+            return None
+        prompt = args[0]
+        limit = (kwargs or {}).get("rate_limit_params") or {}
+        budgets = limit.get("output_token_budget")
+        if self.checkpoint is not None and self.checkpoint.has_reply(prompt):
+            return None
+        output = self.admission.batch_output_limit(*budgets) if budgets else None
+        if limit.get("adaptive_batch"):
+            prefix, items, sizes, total, groups = _batch_groups(
+                prompt, self.batch_sizing.target
+            )
+            group = groups[0]
+            weight = sum(sizes[item["id"]] for item in group)
+            prompt, output = _batch_request(
+                prompt, prefix, group, len(items), weight, total, budgets
+            )
+        elif self.model_budget is not None and SINGLE_INPUT in prompt:
+            prompt = split_single_prompt(prompt, self.model_budget)[0]
+            output = self._single_output_cap(prompt)
+            if output < 1:
+                return None
+        return _request_tokens([{"content": prompt}], output)
+
+    def _single_output_cap(self, prompt):
+        return min(
+            self.model_budget.output_tokens,
+            self.model_budget.context_tokens - estimate_tokens(prompt) - 96,
+        )
+
     def _translate_single(self, prompt, send):
         budget = self.model_budget
-        framing, delimiter, _ = prompt.partition(
-            "\n\nNow translate the following text:\n\n"
-        )
+        framing, delimiter, _ = prompt.partition(SINGLE_INPUT)
         if not delimiter:
             return self._call_with_retry(send, attempts=3)
         prefix_size = len(framing + delimiter)
@@ -506,9 +664,7 @@ class OpenAITranslator(BaseTranslator):
             body = source.strip()
             if not body:
                 return source
-            cap = min(
-                budget.output_tokens, budget.context_tokens - estimate_tokens(part) - 96
-            )
+            cap = self._single_output_cap(part)
             if cap < 1:
                 raise ValueError("单段翻译超出模型上下文预算")
             remaining = _RETRY_BUDGET_SECONDS - (perf_counter() - started)
