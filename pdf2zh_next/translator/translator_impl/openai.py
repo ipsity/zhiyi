@@ -13,6 +13,7 @@ from pdf2zh_next.translator.base_rate_limiter import BaseRateLimiter
 from pdf2zh_next.translator.base_translator import BaseTranslator
 from pdf2zh_next.translator.document_checkpoint import DocumentCheckpoint
 from pdf2zh_next.translator.document_checkpoint import batch_reply
+from pdf2zh_next.translator.document_checkpoint import batch_reply_diagnostics
 from pdf2zh_next.translator.model_budget import SINGLE_INPUT
 from pdf2zh_next.translator.model_budget import ModelBudget
 from pdf2zh_next.translator.model_budget import estimate_tokens
@@ -417,6 +418,10 @@ class OpenAITranslator(BaseTranslator):
                 getattr(response, "usage", None), message
             )
             if standalone:
+                if batch:
+                    self.admission.record_batch_reply_diagnostics(
+                        batch_reply_diagnostics(messages[-1]["content"], message)
+                    )
                 accepted = float(bool(message.strip()) and not truncated)
                 useful = round(source_tokens * accepted)
                 if batch:
@@ -437,6 +442,10 @@ class OpenAITranslator(BaseTranslator):
             if truncated and not batch:
                 raise TruncatedTranslationError("翻译服务返回了截断的单段译文")
             if truncated and standalone:
+                if batch:
+                    self.admission.record_batch_reply_diagnostics(
+                        batch_reply_diagnostics(messages[-1]["content"], message)
+                    )
                 return batch_reply(messages[-1]["content"], message)
             return message
         finally:
@@ -601,6 +610,9 @@ class OpenAITranslator(BaseTranslator):
                 self.admission.count_truncation(batch=batch)
             tokens, estimate = _completion_tokens(completion.usage, text)
             if batch:
+                self.admission.record_batch_reply_diagnostics(
+                    batch_reply_diagnostics(prompt, text)
+                )
                 text = batch_reply(prompt, text)
             elif text and SINGLE_INPUT in prompt:
                 source = prompt.split(SINGLE_INPUT, 1)[1]
