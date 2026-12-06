@@ -53,7 +53,7 @@ def main() -> None:
         env["GIT_CEILING_DIRECTORIES"] = str(tmp)
         subprocess.run([git, "apply", str(patch)], cwd=checkout, env=env, check=True)
         bridge = checkout / "rust" / "py_bridge" / "src" / "lib.rs"
-        if '"ZHIYI_PAGE_BATCHING", 12' not in bridge.read_text(encoding="utf-8"):
+        if '"ZHIYI_PAGE_BATCHING", 13' not in bridge.read_text(encoding="utf-8"):
             raise RuntimeError("The document scheduler patch was not applied.")
         env.setdefault("CARGO_TARGET_DIR", str(ROOT / "build" / "babeldoc-native"))
         if sys.platform == "win32" and not env.get("CFLAGS_x86_64_pc_windows_msvc"):

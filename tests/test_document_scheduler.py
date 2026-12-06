@@ -56,6 +56,7 @@ def test_document_queue_repairs_and_resumes_actual_pdf(tmp_path, monkeypatch):
     names = Counter()
     output_caps = {}
     removed = []
+    cut_inputs = []
     batches_started = 0
     singles_started = 0
     truncated = False
@@ -104,6 +105,8 @@ def test_document_queue_repairs_and_resumes_actual_pdf(tmp_path, monkeypatch):
                             removed.append(items[0]["input"])
                         items = items[1:]
                     if cut:
+                        with lock:
+                            cut_inputs.extend(item["input"] for item in items[-2:])
                         items = items[:-2]
                     text = json.dumps(
                         [
@@ -217,6 +220,7 @@ def test_document_queue_repairs_and_resumes_actual_pdf(tmp_path, monkeypatch):
         assert metrics["limit"] == 3
         assert metrics["http_admission_wait_seconds"] == 0
         assert metrics["truncated_batches"] == 1
+        assert metrics["batch_feedback"]["combined_repairs"] == 1
         encoding = tiktoken.get_encoding("o200k_base")
         widened = False
         for request, kind, prompt, _ in starts:
@@ -268,6 +272,12 @@ def test_document_queue_repairs_and_resumes_actual_pdf(tmp_path, monkeypatch):
                 row["input"] for row in json.loads(prompt.split(_BATCH_INPUT, 1)[1])
             }
 
+        assert len(cut_inputs) == 2
+        assert any(
+            batch_inputs(prompt) == set(cut_inputs)
+            for _, kind, prompt, _ in starts
+            if kind == "batch"
+        )
         limited_inputs = batch_inputs(indexed[limited[0]][1])
         retries = [
             at
