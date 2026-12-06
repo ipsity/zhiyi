@@ -69,7 +69,38 @@ class TranslationHTTPClient(httpx.Client):
                 _delivery.set(sample)
 
     def _send_attempt(self, request, **kwargs):
-        return super().send(request, **kwargs)
+        try:
+            response = super().send(request, **kwargs)
+        except httpx.RequestError as error:
+            kind = {
+                httpx.ConnectTimeout: "connect_timeout",
+                httpx.ReadTimeout: "read_timeout",
+                httpx.WriteTimeout: "write_timeout",
+                httpx.PoolTimeout: "pool_timeout",
+                httpx.ConnectError: "connection_error",
+                httpx.ReadError: "network_read_error",
+                httpx.WriteError: "network_write_error",
+                httpx.CloseError: "connection_close_error",
+                httpx.ProxyError: "proxy_error",
+                httpx.ProtocolError: "protocol_error",
+                httpx.UnsupportedProtocol: "unsupported_protocol",
+                httpx.TooManyRedirects: "too_many_redirects",
+                httpx.DecodingError: "response_decoding_error",
+            }
+            self.admission.record_request_error(
+                next(
+                    (label for cls, label in kind.items() if isinstance(error, cls)),
+                    "transport_error",
+                )
+            )
+            raise
+        if response.status_code >= 400:
+            self.admission.record_request_error(
+                _http_error_kind(response),
+                status=response.status_code,
+                retry_after=_retry_after(response.headers),
+            )
+        return response
 
 
 def _is_retryable(error: Exception) -> bool:
@@ -89,19 +120,80 @@ def _is_retryable(error: Exception) -> bool:
     )
 
 
+def _error_payload(response: httpx.Response) -> dict:
+    try:
+        error = response.json().get("error")
+    except (AttributeError, ValueError, httpx.ResponseNotRead):
+        return {}
+    return error if isinstance(error, dict) else {}
+
+
+def _http_error_kind(response: httpx.Response) -> str:
+    status = response.status_code
+    if status in (400, 422, 429):
+        error = _error_payload(response)
+        codes = {str(error.get(key, "")).lower() for key in ("code", "type")}
+        if status == 429:
+            for kind, recognized in (
+                ("quota_exhausted", {"insufficient_quota", "quota_exceeded"}),
+                ("request_rate_limit", {"rpm_limit_exceeded", "requests_per_minute"}),
+                ("token_rate_limit", {"tpm_limit_exceeded", "tokens_per_minute"}),
+                (
+                    "concurrency_limit",
+                    {"concurrency_limit_exceeded", "too_many_concurrent_requests"},
+                ),
+            ):
+                if codes & recognized:
+                    return kind
+            message = str(error.get("message", "")).lower()
+            matches = [
+                kind
+                for marker, kind in (
+                    ("requests per minute", "request_rate_limit"),
+                    ("tokens per minute", "token_rate_limit"),
+                    ("concurrent requests", "concurrency_limit"),
+                )
+                if marker in message
+            ]
+            if len(matches) == 1:
+                return matches[0]
+            return "rate_limit_unspecified"
+        if codes & {"context_length_exceeded", "context_window_exceeded"}:
+            return "context_length_exceeded"
+        if codes & {"content_filter", "content_policy_violation"}:
+            return "content_filtered"
+        if codes & {
+            "unsupported_parameter",
+            "unknown_parameter",
+            "unrecognized_request_argument",
+        }:
+            return "unsupported_parameter"
+    return {
+        400: "bad_request",
+        401: "authentication_failed",
+        402: "payment_required",
+        403: "permission_denied",
+        404: "endpoint_or_model_not_found",
+        408: "http_request_timeout",
+        409: "request_conflict",
+        413: "request_too_large",
+        415: "unsupported_media_type",
+        422: "unprocessable_request",
+        425: "request_too_early",
+    }.get(status, "server_error" if status >= 500 else "other_http_error")
+
+
 def _terminal_response(response: httpx.Response) -> str | None:
     messages = {
         401: "API Key 无效，请检查密钥。",
         403: "服务拒绝访问，请检查 API Key 的权限。",
         404: "找不到接口或模型，请检查 Base URL 和模型名称。",
     }
-    if response.status_code == 429:
-        try:
-            error = response.json().get("error")
-            if isinstance(error, dict) and error.get("code") == "insufficient_quota":
-                return "API 额度不足，请检查账户额度。"
-        except (AttributeError, ValueError):
-            pass
+    if (
+        response.status_code == 429
+        and _error_payload(response).get("code") == "insufficient_quota"
+    ):
+        return "API 额度不足，请检查账户额度。"
     return messages.get(response.status_code)
 
 
@@ -364,12 +456,16 @@ class OpenAITranslator(BaseTranslator):
                         self.enable_json_mode = False
                     else:
                         raise
+                    self.admission.record_request_error("unsupported_request_option")
                     option_attempts += 1
                     if option_attempts >= _MAX_ATTEMPTS:
                         raise
             self._record_usage(response)
+            if not response.choices:
+                self.admission.record_request_error("missing_choices")
             choice = response.choices[0]
             message = self._remove_cot_content((choice.message.content or "").strip())
+            self._record_output_issue(choice, message)
             truncated = getattr(choice, "finish_reason", None) == "length"
             if truncated:
                 self.admission.count_truncation(batch=batch)
@@ -403,10 +499,23 @@ class OpenAITranslator(BaseTranslator):
             if truncated and standalone:
                 return batch_reply(messages[-1]["content"], message)
             return message
+        except (openai.APIResponseValidationError, json.JSONDecodeError):
+            self.admission.record_request_error("invalid_api_response")
+            raise
         finally:
             _batch_input_tokens.reset(batch_token)
             if delivery_token is not None:
                 _delivery.reset(delivery_token)
+
+    def _record_output_issue(self, choice, text: str) -> None:
+        if choice is None:
+            self.admission.record_request_error("missing_choices")
+        elif getattr(choice, "finish_reason", None) == "content_filter" or getattr(
+            choice.message, "refusal", None
+        ):
+            self.admission.record_request_error("model_refusal")
+        elif not text.strip():
+            self.admission.record_request_error("empty_response")
 
     def _call_with_retry(self, call):
         attempt = 0
@@ -422,7 +531,9 @@ class OpenAITranslator(BaseTranslator):
                 headers = getattr(getattr(error, "response", None), "headers", None)
                 retry_after = _retry_after(headers) if headers is not None else None
                 base = min(60, 1 << min(attempt, 6))
-                delay = max(base * random.SystemRandom().uniform(0.8, 1.2), retry_after or 0)
+                delay = max(
+                    base * random.SystemRandom().uniform(0.8, 1.2), retry_after or 0
+                )
                 self.admission.wait_for_retry(delay)
                 attempt += 1
 
@@ -563,6 +674,7 @@ class OpenAITranslator(BaseTranslator):
             text = self._remove_cot_content(
                 (choice.message.content or "").strip() if choice else ""
             ).strip()
+            self._record_output_issue(choice, text)
             truncated = choice is not None and choice.finish_reason == "length"
             if truncated:
                 self.admission.count_truncation(batch=batch)
@@ -580,6 +692,9 @@ class OpenAITranslator(BaseTranslator):
                     + source[len(source.rstrip()) :]
                 )
             return "ok", text, None, truncated, tokens, estimate
+        except (openai.APIResponseValidationError, json.JSONDecodeError):
+            self.admission.record_request_error("invalid_api_response")
+            raise
         except openai.APIError as error:
             response = getattr(error, "response", None)
             status = response.status_code if response is not None else None
@@ -589,6 +704,7 @@ class OpenAITranslator(BaseTranslator):
                 raise RuntimeError(reason) from None
             if isinstance(error, openai.BadRequestError):
                 if output and option and rejected_option(error, option):
+                    self.admission.record_request_error("unsupported_output_limit")
                     if self._output_option == option:
                         self._output_option = (
                             "max_tokens" if option == "max_completion_tokens" else None
@@ -597,6 +713,7 @@ class OpenAITranslator(BaseTranslator):
                 if "response_format" in options and rejected_option(
                     error, "response_format"
                 ):
+                    self.admission.record_request_error("unsupported_json_mode")
                     self.enable_json_mode = False
                     return "option", "", None, False, 0, False
                 if str(error.code or "").lower() in {

@@ -2,6 +2,7 @@
 
 import logging
 import time
+from collections import Counter
 from collections import deque
 from math import ceil
 from statistics import median
@@ -64,6 +65,9 @@ class AdaptiveLimiter:
         self._batch_empty_outputs = 0
         self._batch_unexpected_items = 0
         self._server_errors = self._transport_errors = 0
+        self._request_errors: Counter[str] = Counter()
+        self._http_error_statuses: Counter[int] = Counter()
+        self._last_request_error = None
         self._tokens = self._estimated_tokens = 0
         self._accepted_tokens = 0
         self._source_tokens = 0
@@ -108,6 +112,20 @@ class AdaptiveLimiter:
         with self._condition:
             self._truncated += 1
             self._batch_truncated += int(batch)
+
+    def record_request_error(
+        self, kind: str, *, status: int | None = None, retry_after: float | None = None
+    ) -> None:
+        with self._condition:
+            self._request_errors[kind] += 1
+            if status is not None:
+                self._http_error_statuses[status] += 1
+            self._last_request_error = {
+                "type": kind,
+                "http_status": status,
+                "retry_after_seconds": retry_after,
+                "unix_time": round(time.time(), 3),
+            }
 
     def record_batch_reply_diagnostics(self, diagnostics: dict) -> None:
         """Accumulate structural problems found while normalizing a batch reply."""
@@ -210,6 +228,21 @@ class AdaptiveLimiter:
                 else None,
                 "failed_attempts": self._failures_total,
                 "http_429": self._rate_limits,
+                "request_errors": dict(self._request_errors),
+                "http_error_statuses": dict(self._http_error_statuses),
+                "last_request_error": self._last_request_error,
+                "response_errors": {
+                    kind: total
+                    for kind, total in {
+                        "truncated_response": self._truncated,
+                        "invalid_batch_json": self._batch_json_parse_errors,
+                        "missing_batch_item": self._batch_missing_items,
+                        "duplicate_batch_item": self._batch_duplicate_items,
+                        "empty_batch_item": self._batch_empty_outputs,
+                        "unexpected_batch_item": self._batch_unexpected_items,
+                    }.items()
+                    if total
+                },
                 "consecutive_429": self._consecutive_429,
                 "batch_json_parse_errors": self._batch_json_parse_errors,
                 "batch_partial_json_recoveries": self._batch_partial_json_recoveries,

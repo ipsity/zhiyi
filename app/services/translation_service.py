@@ -5,9 +5,11 @@ import hashlib
 import json
 import logging
 import time
+from collections import Counter
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
@@ -62,11 +64,21 @@ def _paragraph_diagnostics(report_path: Path) -> dict:
         "placeholder_failures": 0,
         "paragraph_translation_errors": 0,
     }
-    quality_markers = (
-        "same as input",
-        "too long or too short",
-        "edit distance is too small",
-    )
+    markers = {
+        "same_as_source": ("same as input",),
+        "abnormal_length": ("too long or too short",),
+        "too_similar_to_source": ("edit distance is too small",),
+        "placeholder_mismatch": ("placeholder", "占位符"),
+        "missing_batch_translation": ("批次缺少可用译文", "not found in response"),
+        "missing_single_translation": ("服务未返回可用的单段译文",),
+        "translation_budget_exceeded": ("超出模型上下文或输出预算",),
+        "unsupported_option": ("请求参数不兼容",),
+        "rate_limited": ("服务持续限流",),
+        "transient_request_failure": ("网络或服务暂时异常",),
+        "engine_failure": ("翻译引擎未能完成段落请求",),
+    }
+    quality_types = {"same_as_source", "abnormal_length", "too_similar_to_source"}
+    counts: Counter[str] = Counter()
     seen = set()
     for kind in ("page", "cross_page", "cross_column"):
         for group_index, group in enumerate(report.get(kind, [])):
@@ -90,16 +102,25 @@ def _paragraph_diagnostics(report_path: Path) -> dict:
                         for attempt in attempts
                     )
                 )
-                errors = [
+                errors = {
                     str(attempt.get("error_message") or "").lower()
                     for attempt in attempts
-                ]
-                result["quality_rejections"] += int(
-                    any(
-                        any(marker in error for marker in quality_markers)
-                        for error in errors
+                    if attempt.get("error_message")
+                }
+                kinds = set()
+                for error in errors:
+                    kinds.add(
+                        next(
+                            (
+                                kind
+                                for kind, values in markers.items()
+                                if any(value in error for value in values)
+                            ),
+                            "other_paragraph_failure",
+                        )
                     )
-                )
+                counts.update(kinds)
+                result["quality_rejections"] += int(bool(kinds & quality_types))
                 output = item.get("output")
                 result["placeholder_failures"] += int(
                     bool(output and str(output).strip())
@@ -108,7 +129,28 @@ def _paragraph_diagnostics(report_path: Path) -> dict:
                 result["paragraph_translation_errors"] += int(
                     any(error for error in errors)
                 )
-    return result
+    return {**result, "paragraph_errors": dict(sorted(counts.items()))}
+
+
+def _write_stats(path: Path, stats: dict) -> None:
+    with NamedTemporaryFile(
+        dir=path.parent, suffix=".json.tmp", delete=False
+    ) as stream:
+        temporary = Path(stream.name)
+    try:
+        temporary.write_text(json.dumps(stats, indent=2), encoding="utf-8")
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _task_error_kind(event: dict) -> str:
+    return {
+        "BabeldocError": "document_engine_error",
+        "IPCError": "subprocess_transport_error",
+        "SubprocessCrashError": "subprocess_crash",
+        "SubprocessError": "subprocess_error",
+    }.get(event.get("error_type"), "translation_error")
 
 
 class TranslationService:
@@ -226,21 +268,31 @@ class TranslationService:
         settings.validate_settings()
 
         for pdf_file in files:
-            run_metrics = []
             started = time.monotonic()
-            yield {"type": "file_start", "source_file": str(pdf_file)}
-            settings.translation.output = str(output_directory)
-            settings._document_checkpoint = await asyncio.to_thread(
-                _checkpoint_path, pdf_file, settings
-            )
-            checkpoint = DocumentCheckpoint(settings._document_checkpoint)
-            with TemporaryDirectory(dir=output_directory, prefix=".zhiyi-") as folder:
-                stage = Path(folder)
-                settings.translation.output = folder
-                settings._paragraph_report = stage / "translate_tracking.json"
-                finish = None
-                latest = {}
-                try:
+            stats_path = output_directory / f"{pdf_file.stem}.translation-stats.json"
+            latest = {}
+            last_saved_at = started - 5
+            await self._record_metrics(stats_path, started, [latest], status="running")
+            yield {
+                "type": "file_start",
+                "source_file": str(pdf_file),
+                "stats_path": str(stats_path),
+            }
+            phase = "input_or_checkpoint_error"
+            try:
+                settings.translation.output = str(output_directory)
+                settings._document_checkpoint = await asyncio.to_thread(
+                    _checkpoint_path, pdf_file, settings
+                )
+                checkpoint = DocumentCheckpoint(settings._document_checkpoint)
+                with TemporaryDirectory(
+                    dir=output_directory, prefix=".zhiyi-"
+                ) as folder:
+                    stage = Path(folder)
+                    settings.translation.output = folder
+                    settings._paragraph_report = stage / "translate_tracking.json"
+                    finish = None
+                    phase = "translation_error"
                     async with aclosing(
                         do_translate_async_stream(settings, pdf_file)
                     ) as stream:
@@ -252,106 +304,121 @@ class TranslationService:
                                     for key, value in event.items()
                                     if key != "type"
                                 }
+                                now = time.monotonic()
+                                if now - last_saved_at >= 5:
+                                    await self._record_metrics(
+                                        stats_path, started, [latest], status="running"
+                                    )
+                                    last_saved_at = now
                             if kind == "finish":
                                 finish = event
                                 break
                             if kind == "error":
                                 event["stats"] = await self._record_metrics(
-                                    output_directory,
-                                    pdf_file,
+                                    stats_path,
                                     started,
-                                    None,
-                                    None,
                                     [latest],
                                     status="error",
+                                    task_error=_task_error_kind(event),
                                 )
                             yield {**event, "source_file": str(pdf_file)}
                             if kind == "error":
                                 return
-                except asyncio.CancelledError:
-                    await self._record_metrics(
-                        output_directory,
-                        pdf_file,
-                        started,
-                        None,
-                        None,
-                        [latest],
-                        status="cancelled",
+                    phase = "paragraph_report_error"
+                    if finish is None or not settings._paragraph_report.is_file():
+                        raise RuntimeError(f"{pdf_file.name} 缺少段落核对结果。")
+                    total, pending = await asyncio.to_thread(
+                        checkpoint.reconcile,
+                        settings._paragraph_report,
+                        invalidate_replies=False,
                     )
-                    raise
-                if finish is None or not settings._paragraph_report.is_file():
-                    raise RuntimeError(f"{pdf_file.name} 缺少段落核对结果。")
-                total, pending = await asyncio.to_thread(
-                    checkpoint.reconcile,
-                    settings._paragraph_report,
-                    invalidate_replies=False,
-                )
-                run_metrics.append(
-                    {
+                    latest = {
+                        **latest,
                         **finish.get("request_metrics", {}),
                         **await asyncio.to_thread(
                             _paragraph_diagnostics, settings._paragraph_report
                         ),
                         "pending_paragraphs": len(pending),
                     }
-                )
-                result = finish["translate_result"]
-                paths = [Path(result.dual_pdf_path), Path(result.mono_pdf_path)]
-                if any(
-                    p.parent.resolve() != stage.resolve() or not p.is_file()
-                    for p in paths
-                ):
-                    raise RuntimeError(f"{pdf_file.name} 的 PDF 尚未全部写出。")
-                outputs = [
-                    path.replace(
-                        output_directory
-                        / (path.stem + ".待补译.pdf" if pending else path.name)
+                    phase = "pdf_output_error"
+                    result = finish["translate_result"]
+                    paths = [Path(result.dual_pdf_path), Path(result.mono_pdf_path)]
+                    if any(
+                        p.parent.resolve() != stage.resolve() or not p.is_file()
+                        for p in paths
+                    ):
+                        raise RuntimeError(f"{pdf_file.name} 的 PDF 尚未全部写出。")
+                    outputs = [
+                        path.replace(
+                            output_directory
+                            / (path.stem + ".待补译.pdf" if pending else path.name)
+                        )
+                        for path in paths
+                    ]
+                    result.dual_pdf_path, result.mono_pdf_path = outputs
+                    for alias, original, published in zip(
+                        ("no_watermark_dual_pdf_path", "no_watermark_mono_pdf_path"),
+                        paths,
+                        outputs,
+                        strict=True,
+                    ):
+                        if getattr(result, alias, None) == original:
+                            setattr(result, alias, published)
+                    outcome = {
+                        **finish,
+                        "type": "partial" if pending else "finish",
+                        "total": total,
+                        "pending": len(pending),
+                        "source_file": str(pdf_file),
+                    }
+                    outcome["stats"] = await self._record_metrics(
+                        stats_path,
+                        started,
+                        [latest],
+                        total=total,
+                        pending=len(pending),
+                        status=outcome["type"],
                     )
-                    for path in paths
-                ]
-                result.dual_pdf_path, result.mono_pdf_path = outputs
-                for alias, original, published in zip(
-                    ("no_watermark_dual_pdf_path", "no_watermark_mono_pdf_path"),
-                    paths,
-                    outputs,
-                    strict=True,
-                ):
-                    if getattr(result, alias, None) == original:
-                        setattr(result, alias, published)
-                outcome = {
-                    **finish,
-                    "type": "partial" if pending else "finish",
-                    "total": total,
-                    "pending": len(pending),
-                    "source_file": str(pdf_file),
-                }
-                outcome["stats"] = await self._record_metrics(
-                    output_directory,
-                    pdf_file,
-                    started,
-                    total,
-                    len(pending),
-                    run_metrics,
-                    status=outcome["type"],
+                    yield outcome
+            except asyncio.CancelledError:
+                await self._record_metrics(
+                    stats_path, started, [latest], status="cancelled"
                 )
-                yield outcome
+                raise
+            except Exception:
+                await self._record_metrics(
+                    stats_path,
+                    started,
+                    [latest],
+                    status="error",
+                    task_error=phase,
+                )
+                raise
 
     async def _record_metrics(
-        self, output, source, started, total, pending, passes, *, status
+        self,
+        path,
+        started,
+        passes,
+        *,
+        status,
+        total=None,
+        pending=None,
+        task_error=None,
     ):
         stats = {
+            "schema_version": 1,
             "status": status,
+            "updated_at_unix": round(time.time(), 3),
             "seconds": round(time.monotonic() - started, 3),
             "fixed_concurrency": self._fixed_concurrency,
             "paragraphs": total,
             "failed_paragraphs": pending,
+            "task_errors": {task_error: 1} if task_error else {},
             "passes": passes,
         }
-        path = output / f"{source.stem}.translation-stats.json"
         try:
-            await asyncio.to_thread(
-                path.write_text, json.dumps(stats, indent=2), encoding="utf-8"
-            )
+            await asyncio.to_thread(_write_stats, path, stats)
         except OSError:
             logger.warning("Could not write translation metrics", exc_info=True)
         return stats

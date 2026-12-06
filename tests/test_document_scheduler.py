@@ -208,6 +208,10 @@ def test_document_queue_repairs_and_resumes_actual_pdf(tmp_path, monkeypatch):
         metrics = asyncio.run(run(api, "first"))
         assert metrics["http_429"] == 1
         assert metrics["http_5xx"] == 1
+        assert metrics["request_errors"]["rate_limit_unspecified"] == 1
+        assert metrics["request_errors"]["server_error"] == 1
+        assert metrics["http_error_statuses"] == {429: 1, 503: 1}
+        assert metrics["response_errors"]["truncated_response"] >= 1
         assert metrics["retries"] == 5
         assert metrics["peak_in_flight"] == 4
         assert metrics["limit"] == 3
@@ -258,10 +262,19 @@ def test_document_queue_repairs_and_resumes_actual_pdf(tmp_path, monkeypatch):
             at for _, kind, _, at in starts if kind != "probe" and at > limited[1]
         ]
         assert min(after_cooldown) - limited[1] < 0.58
+
+        def batch_inputs(prompt):
+            return {
+                row["input"] for row in json.loads(prompt.split(_BATCH_INPUT, 1)[1])
+            }
+
+        limited_inputs = batch_inputs(indexed[limited[0]][1])
         retries = [
             at
-            for _, _, prompt, at in starts
-            if prompt == indexed[limited[0]][1] and at > limited[1]
+            for _, kind, prompt, at in starts
+            if kind == "batch"
+            and at > limited[1]
+            and limited_inputs & batch_inputs(prompt)
         ]
         assert retries and min(retries) - limited[1] >= 0.58
         assert any(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from PySide6.QtCore import QSize
@@ -24,6 +25,8 @@ from PySide6.QtWidgets import QWidget
 
 from app.services.settings_service import SettingsService
 from app.services.translation_service import TranslationService
+from app.ui.diagnostics import format_error_counts
+from app.ui.diagnostics import latest_error_text
 from app.ui.pages import AboutPage
 from app.ui.pages import HistoryPage
 from app.ui.pages import SettingsPage
@@ -146,6 +149,7 @@ class MainWindow(QMainWindow):
             lambda: self._open_path(self._output_dir)
         )
         self.translate_page.open_path.connect(self._open_path)
+        self.translate_page.diagnostics_requested.connect(self._show_diagnostics)
 
         self.settings_page.save_requested.connect(self._save_api)
         self.settings_page.test_requested.connect(self._test_connection)
@@ -379,6 +383,7 @@ class MainWindow(QMainWindow):
         if kind == "file_start":
             self._active_file = path
             self._paragraph_progress = ""
+            self.translate_page.set_diagnostics_path(event.get("stats_path", ""))
             self.translate_page.set_progress_indeterminate(False)
             self.translate_page.set_status(
                 f"{self._completed_files + 1} / {count}" if count > 1 else ""
@@ -386,14 +391,20 @@ class MainWindow(QMainWindow):
             self.translate_page.update_file_state(path, "running", 0)
             return
         if kind == "request_activity":
-            if self._paragraph_progress:
+            error = event.get("last_request_error")
+            if self._paragraph_progress or error:
                 idle = event.get("seconds_since_response")
                 activity = (
                     f" · {idle} 秒未回包" if idle is not None and idle >= 10 else ""
                 )
-                self.translate_page.set_status(
-                    f"{self._paragraph_progress} · 请求中 {event['in_flight']} · 排队 {event['waiting']}{activity}"
+                status = (
+                    f"请求中 {event['in_flight']} · 排队 {event['waiting']}{activity}"
                 )
+                if self._paragraph_progress:
+                    status = f"{self._paragraph_progress} · {status}"
+                if error:
+                    status += f" · 最近异常：{latest_error_text(error)}"
+                self.translate_page.set_status(status)
             return
         if kind in ("finish", "partial"):
             result = event.get("translate_result")
@@ -416,7 +427,9 @@ class MainWindow(QMainWindow):
             return
         if "overall_progress" in event:
             if event.get("stage") == "Translate Paragraphs":
-                self._paragraph_progress = f"已处理段落 {event['stage_current']}/{event['stage_total']}"
+                self._paragraph_progress = (
+                    f"已处理段落 {event['stage_current']}/{event['stage_total']}"
+                )
                 self.translate_page.set_status(self._paragraph_progress)
             percent = max(0, min(99, int(event["overall_progress"])))
             self.translate_page.update_file_state(path, "running", percent)
@@ -436,7 +449,9 @@ class MainWindow(QMainWindow):
     def _show_completion(self) -> None:
         if self._pending_paragraphs:
             self.translate_page.set_percent("")
-            self._show_task_feedback(f"还有 {self._pending_paragraphs} 段待补译。再次开始可继续。")
+            self._show_task_feedback(
+                f"还有 {self._pending_paragraphs} 段待补译。再次开始可继续。"
+            )
             return
         self.translate_page.set_progress_value(100)
         self.translate_page.set_percent("")
@@ -456,6 +471,23 @@ class MainWindow(QMainWindow):
         self.translate_page.set_status(text, kind)
         if self.stack.currentIndex() != self.TRANSLATE_PAGE:
             self.toast.show_message(text, kind)
+
+    @Slot(str)
+    def _show_diagnostics(self, path: str) -> None:
+        try:
+            report = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            self.toast.show_message("暂时无法读取错误统计。", "error")
+            return
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("错误统计")
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setText(format_error_counts(report))
+        open_report = dialog.addButton("打开 JSON", QMessageBox.ButtonRole.ActionRole)
+        dialog.addButton(QMessageBox.StandardButton.Close)
+        dialog.exec()
+        if dialog.clickedButton() is open_report:
+            self._open_path(path)
 
     @Slot()
     def _cancel(self) -> None:

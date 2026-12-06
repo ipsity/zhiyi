@@ -135,6 +135,7 @@ class TranslatePage(QWidget):
     remove_requested = Signal(object)
     output_change_requested = Signal()
     open_output_requested = Signal()
+    diagnostics_requested = Signal(str)
     open_path = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -142,6 +143,7 @@ class TranslatePage(QWidget):
         self.setAccessibleName("翻译队列")
         self._rows: dict[Path, QueueRow] = {}
         self._busy = False
+        self._diagnostics_path = ""
         outer = _page_layout(self)
 
         header = PageHeader("翻译队列")
@@ -183,7 +185,14 @@ class TranslatePage(QWidget):
         self._percent = QLabel()
         self._percent.setObjectName("rowStatus")
         self._percent.hide()
+        self._diagnostics = action_button("错误统计", "ghost")
+        self._diagnostics.setAccessibleIdentifier("translation.diagnostics")
+        self._diagnostics.clicked.connect(
+            lambda: self.diagnostics_requested.emit(self._diagnostics_path)
+        )
+        self._diagnostics.hide()
         feedback.addWidget(self._status, 1)
+        feedback.addWidget(self._diagnostics)
         feedback.addWidget(self._percent)
         actions.addLayout(feedback)
 
@@ -267,6 +276,7 @@ class TranslatePage(QWidget):
             row.clear_result()
             row.set_state("waiting")
         self.set_percent("")
+        self.set_diagnostics_path("")
         self.set_progress_value(0)
         self._overall.setVisible(len(self._rows) > 1)
 
@@ -280,6 +290,10 @@ class TranslatePage(QWidget):
 
     def set_status(self, text: str, kind: str = "") -> None:
         _set_feedback(self._status, text, kind)
+
+    def set_diagnostics_path(self, path: str) -> None:
+        self._diagnostics_path = path
+        self._diagnostics.setVisible(bool(path))
 
     def set_percent(self, text: str) -> None:
         self._percent.setText(text)
