@@ -26,7 +26,6 @@ logger = logging.getLogger(__name__)
 
 _MAX_ATTEMPTS = 3
 _batch_input_tokens = ContextVar("translation_batch_input_tokens", default=None)
-_quota_tokens = ContextVar("translation_quota_tokens", default=1)
 _scheduled_request = ContextVar("scheduled_translation_request", default=False)
 # False selects transport-level success counting for non-translation calls.
 # Translation calls report success after decoding usable output.
@@ -49,8 +48,7 @@ class TranslationHTTPClient(httpx.Client):
     def send(self, request: httpx.Request, **kwargs) -> httpx.Response:
         if _scheduled_request.get():
             return self._send_attempt(request, **kwargs)
-        reserved = _quota_tokens.get()
-        admission = self.admission.acquire(reserved)
+        admission = self.admission.acquire()
         response = None
         try:
             if (tokens := _batch_input_tokens.get()) is not None:
@@ -65,49 +63,13 @@ class TranslationHTTPClient(httpx.Client):
             sample = self.admission.release(
                 admission,
                 status=status,
-                retry_after=_retry_after(response.headers)
-                if status in {429, 503}
-                else None,
-                rate_limit_scope=_rate_limit_scope(
-                    status, response.headers if response is not None else None
-                ),
                 track_result=deferred,
-                quota_headers=response.headers if response is not None else None,
-                reserved_tokens=reserved,
             )
             if deferred:
                 _delivery.set(sample)
 
     def _send_attempt(self, request, **kwargs):
         return super().send(request, **kwargs)
-
-
-def _rate_limit_scope(status, headers):
-    """Only explicit provider scope metadata can establish a shared limit."""
-    if status != 429 or headers is None:
-        return "request"
-    scope = headers.get("x-ratelimit-scope", "").strip().lower()
-    if scope in {"api-key", "model", "account"}:
-        pass
-    elif scope == "request":
-        scope = "request-explicit"
-    else:
-        scope = "request"
-    logger.warning(
-        "HTTP status=%s retry_after_raw=%r retry_after_ms_raw=%r "
-        "retry_after_seconds=%s reason=%s cooldown_scope=%s",
-        status,
-        headers.get("retry-after"),
-        headers.get("retry-after-ms"),
-        _retry_after(headers),
-        "explicit-shared-scope"
-        if scope in {"api-key", "model", "account"}
-        else "explicit-request-scope"
-        if scope == "request-explicit"
-        else "unconfirmed-scope",
-        scope,
-    )
-    return scope
 
 
 def _is_retryable(error: Exception) -> bool:
@@ -209,12 +171,6 @@ class TruncatedTranslationError(ValueError):
     pass
 
 
-def _request_tokens(messages, output_tokens):
-    return sum(estimate_tokens(message["content"]) for message in messages) + (
-        output_tokens or 256
-    )
-
-
 def _accepted_batch_source_tokens(prompt, reply, source_tokens):
     try:
         inputs = json.loads(prompt.split("## Here is the input:\n\n", 1)[1])
@@ -245,12 +201,6 @@ class OpenAITranslator(BaseTranslator):
             fixed or MAX_ADAPTIVE_REQUESTS,
             fixed=fixed is not None,
         )
-        engine = settings.translate_engine_settings
-        self.admission.configure_target(
-            engine.openai_base_url or "https://api.openai.com/v1",
-            engine.openai_api_key or "",
-            engine.openai_model,
-        )
         self.model_budget = (
             ModelBudget.for_endpoint(
                 settings.translate_engine_settings.openai_base_url
@@ -276,7 +226,7 @@ class OpenAITranslator(BaseTranslator):
                 if self.timeout
                 else httpx.Timeout(120.0, connect=10.0)
             ),
-            # Transient failures are retried below with a shared 429 cooldown.
+            # Transient failures are retried per task; healthy work keeps dispatching.
             max_retries=0,
             http_client=TranslationHTTPClient(self.admission),
         )
@@ -379,7 +329,6 @@ class OpenAITranslator(BaseTranslator):
         standalone = _delivery.get() is False
         delivery_token = _delivery.set(None) if standalone else None
         batch_token = _batch_input_tokens.set(batch_tokens)
-        quota_token = _quota_tokens.set(_request_tokens(messages, output_tokens))
         option_attempts = 0
         try:
             while True:
@@ -456,7 +405,6 @@ class OpenAITranslator(BaseTranslator):
             return message
         finally:
             _batch_input_tokens.reset(batch_token)
-            _quota_tokens.reset(quota_token)
             if delivery_token is not None:
                 _delivery.reset(delivery_token)
 
@@ -527,9 +475,6 @@ class OpenAITranslator(BaseTranslator):
 
         return self._call_with_retry(send)
 
-    def document_request_tokens(self, prompt, output):
-        return _request_tokens([{"content": prompt}], output)
-
     def document_single_parts(self, prompt, split_after_truncation=False):
         budget = self.model_budget
         if budget is None:
@@ -589,7 +534,7 @@ class OpenAITranslator(BaseTranslator):
         if not self.ignore_cache and reply.strip():
             self.cache.set(f"document-v2:{self.document_cache_scope}\n{prompt}", reply)
 
-    def document_request(self, prompt, source_tokens, output, batch, permit, cost):
+    def document_request(self, prompt, source_tokens, output, batch, permit):
         """Perform one HTTP attempt. Return retry and completeness signals to Rust."""
         native = _scheduled_request.set(True)
         batch_tokens = _batch_input_tokens.set(source_tokens if batch else None)
@@ -674,13 +619,7 @@ class OpenAITranslator(BaseTranslator):
             self.admission.release(
                 permit,
                 status=status,
-                retry_after=_retry_after(headers)
-                if status in {429, 503}
-                else None,
-                rate_limit_scope=_rate_limit_scope(status, headers),
                 track_result=True,
-                quota_headers=headers,
-                reserved_tokens=cost,
             )
             if not batch:
                 self.admission.record_fallback_time(time.monotonic() - permit.started)
