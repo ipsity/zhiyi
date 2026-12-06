@@ -1,5 +1,6 @@
 """Conservative defaults and optional model capabilities for desktop translation."""
 
+import json
 import os
 import re
 from dataclasses import dataclass
@@ -60,10 +61,69 @@ def estimate_tokens(text: str) -> int:
 
 
 SINGLE_INPUT = "\n\nNow translate the following text:\n\n"
+_PLACEHOLDER_MARKUP = re.compile(r"(\{v[0-9]+\}|<style id='[0-9]+'>|</style>)")
+_UNEXPECTED_PLACEHOLDER = re.compile(r"\{\s*v\s*[0-9]+\s*\}|<\s*/?\s*style\b", re.I)
 _TEXT_UNITS = re.compile(
     r"<!--.*?-->|<[^>\n]+>|\{[^{}\n]+\}|\[\[.*?\]\]|%%.*?%%|%[sd]|[^\s<\[\{%]+|\s+|.",
     re.DOTALL,
 )
+
+
+def protected_repair(
+    prompt: str, budget: ModelBudget | None
+) -> tuple[str, int, list[str]] | None:
+    """Build one request for the translatable spans, keeping markup in a local layout."""
+    prefix, separator, source = prompt.partition(SINGLE_INPUT)
+    if not separator or budget is None:
+        return None
+    layout = _PLACEHOLDER_MARKUP.split(source)
+    if len(layout) == 1:
+        return None
+    spans = [
+        {"id": index, "input": part.strip()}
+        for index, part in enumerate(layout)
+        if index % 2 == 0 and any(char.isalpha() for char in part)
+    ]
+    if not spans:
+        return None
+    prefix = prefix.rsplit("\n## Output\n", 1)[0]
+    request = (
+        f"{prefix}\n\n## Output for this repair\n"
+        "The numbered entries are consecutive text spans of one paragraph. "
+        "A gap between IDs marks a locally preserved formula or style boundary. "
+        "Use the surrounding entries as context, and keep each entry's meaning in its own output. "
+        'Return a JSON array of objects with numeric "id" and translated string "output". '
+        "Return each ID exactly once. Do not add formulas, tags, or Markdown."
+        "\n\n## Here is the input:\n\n"
+        + json.dumps(spans, ensure_ascii=False, separators=(",", ":"))
+    )
+    reserve = max(
+        256,
+        2 * sum(estimate_tokens(row["input"]) for row in spans) + 16 * len(spans) + 64,
+    )
+    available = min(
+        budget.output_tokens, budget.context_tokens - estimate_tokens(request) - 96
+    )
+    if available < reserve:
+        return None
+    return request, min(available, reserve + reserve // 2), layout
+
+
+def restore_protected_repair(layout: list[str], rows: list[dict]) -> str:
+    """Restore markup after batch_reply has matched responses to the requested IDs."""
+    restored = layout.copy()
+    for row in rows:
+        output = row["output"]
+        if output is None or _UNEXPECTED_PLACEHOLDER.search(output):
+            return ""
+        index = row["id"]
+        source = layout[index]
+        restored[index] = (
+            source[: len(source) - len(source.lstrip())]
+            + output.strip()
+            + source[len(source.rstrip()) :]
+        )
+    return "".join(restored)
 
 
 def split_single_prompt(prompt: str, budget: ModelBudget, *, max_input=None):

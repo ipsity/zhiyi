@@ -18,6 +18,8 @@ from pdf2zh_next.translator.document_checkpoint import batch_reply_diagnostics
 from pdf2zh_next.translator.model_budget import SINGLE_INPUT
 from pdf2zh_next.translator.model_budget import ModelBudget
 from pdf2zh_next.translator.model_budget import estimate_tokens
+from pdf2zh_next.translator.model_budget import protected_repair
+from pdf2zh_next.translator.model_budget import restore_protected_repair
 from pdf2zh_next.translator.model_budget import split_single_prompt
 from pdf2zh_next.translator.rate_limiter.adaptive import MAX_ADAPTIVE_REQUESTS
 from pdf2zh_next.translator.rate_limiter.adaptive import AdaptiveLimiter
@@ -607,6 +609,13 @@ class OpenAITranslator(BaseTranslator):
         ]
 
     def document_repair_parts(self, prompt, attempt=1):
+        if attempt < 3 and (repair := protected_repair(prompt, self.model_budget)):
+            return [repair]
+        if attempt == 0:
+            return [
+                (part, output, None)
+                for part, output in self.document_single_parts(prompt)
+            ]
         instruction = (
             "Return only the translated text. Preserve every formula and formatting "
             "placeholder exactly once, including its delimiters and ID.\n"
@@ -621,7 +630,10 @@ class OpenAITranslator(BaseTranslator):
                 "Before answering, verify that each placeholder appears exactly once "
                 "and that the output is a complete translation.\n"
             )
-        return self.document_single_parts(instruction + "\n" + prompt)
+        return [
+            (part, output, None)
+            for part, output in self.document_single_parts(instruction + "\n" + prompt)
+        ]
 
     def document_cached(self, prompt, keys, batch):
         rows = (
@@ -645,14 +657,16 @@ class OpenAITranslator(BaseTranslator):
         if not self.ignore_cache and reply.strip():
             self.cache.set(f"document-v2:{self.document_cache_scope}\n{prompt}", reply)
 
-    def document_request(self, prompt, source_tokens, output, batch, permit):
+    def document_request(
+        self, prompt, source_tokens, output, batch, permit, *, repair_layout=None
+    ):
         """Perform one HTTP attempt. Return retry and completeness signals to Rust."""
         native = _scheduled_request.set(True)
         batch_tokens = _batch_input_tokens.set(source_tokens if batch else None)
         status, headers = None, None
         option = self._output_option
         options = self.options.copy()
-        if self.enable_json_mode and batch:
+        if self.enable_json_mode and (batch or repair_layout is not None):
             options["response_format"] = {"type": "json_object"}
         if output and option:
             options[option] = output
@@ -684,6 +698,14 @@ class OpenAITranslator(BaseTranslator):
                     batch_reply_diagnostics(prompt, text)
                 )
                 text = batch_reply(prompt, text)
+            elif repair_layout is not None:
+                text = restore_protected_repair(
+                    repair_layout, json.loads(batch_reply(prompt, text))
+                )
+                if not text:
+                    self.admission.record_request_error("invalid_protected_repair")
+                # Completeness is determined by the expected IDs, including on length responses.
+                truncated = False
             elif text and SINGLE_INPUT in prompt:
                 source = prompt.split(SINGLE_INPUT, 1)[1]
                 text = (

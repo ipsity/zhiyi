@@ -7,6 +7,8 @@ import pytest
 from pdf2zh_next.translator.document_checkpoint import DocumentCheckpoint
 from pdf2zh_next.translator.document_checkpoint import batch_reply
 from pdf2zh_next.translator.document_checkpoint import batch_reply_diagnostics
+from pdf2zh_next.translator.model_budget import SINGLE_INPUT
+from pdf2zh_next.translator.model_budget import ModelBudget
 from pdf2zh_next.translator.rate_limiter.adaptive import AdaptiveLimiter
 from test_translation_concurrency import _make_translator
 
@@ -58,6 +60,60 @@ def test_truncated_batch_keeps_only_complete_rows():
         None,
         None,
     ]
+
+
+@pytest.mark.parametrize("problem", [None, "missing", "duplicate", "invented_marker"])
+def test_protected_repair_preserves_original_markup(monkeypatch, problem):
+    translator = _make_translator()
+    translator.model_budget = ModelBudget(4096, 3072, "conservative")
+    source = "Before {v0}  <style id='1'>inside</style> after {v2}."
+    prompt = "Translate into Chinese." + SINGLE_INPUT + source
+    [(repair, output, layout)] = translator.document_repair_parts(prompt, attempt=0)
+    assert layout is not None
+
+    def send(_client, request, **_kwargs):
+        wire = json.loads(request.content)["messages"][0]["content"]
+        spans = json.loads(wire.split("## Here is the input:\n\n", 1)[1])
+        assert [row["input"] for row in spans] == ["Before", "inside", "after"]
+        assert all(token not in wire for token in ("{v0}", "{v2}", "<style id='1'>"))
+        rows = [
+            {"id": row["id"], "output": translated}
+            for row, translated in zip(spans, ("之前", "里面", "之后"), strict=True)
+        ]
+        if problem == "missing":
+            rows.pop()
+        elif problem == "duplicate":
+            rows.append(rows[0])
+        elif problem == "invented_marker":
+            rows[0]["output"] += "{v9}"
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": json.dumps(rows[::-1])},
+                    }
+                ]
+            },
+        )
+
+    monkeypatch.setattr(httpx.Client, "send", send)
+    permit, _ = translator.admission.try_start()
+    with translator.client:
+        status, text, _, truncated, _, _ = translator.document_request(
+            repair, 12, output, False, permit, repair_layout=layout
+        )
+    assert status == "ok"
+    assert not truncated
+    if problem:
+        assert not text
+        assert translator.admission.snapshot()["request_errors"] == {
+            "invalid_protected_repair": 1
+        }
+    else:
+        assert text == "之前 {v0}  <style id='1'>里面</style> 之后 {v2}."
 
 
 def test_truncated_completion_keeps_valid_batch_rows_but_rejects_single(

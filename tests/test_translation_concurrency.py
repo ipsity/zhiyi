@@ -30,11 +30,11 @@ def test_old_native_scheduler_is_rejected_before_creating_translator(
         translate_engine_settings=OpenAISettings(openai_api_key="test")
     )
     settings._paragraph_report = tmp_path / "translation-tracking.json"
-    monkeypatch.setattr(_rust_il, "ZHIYI_PAGE_BATCHING", 12, raising=False)
+    monkeypatch.setattr(_rust_il, "ZHIYI_PAGE_BATCHING", 13, raising=False)
     create_translator = Mock()
     monkeypatch.setattr("pdf2zh_next.high_level.get_translator", create_translator)
 
-    with pytest.raises(RuntimeError, match="需要调度接口 13，当前为 12"):
+    with pytest.raises(RuntimeError, match="需要调度接口 14，当前为 13"):
         create_babeldoc_config(settings, tmp_path / "sample.pdf")
     create_translator.assert_not_called()
 

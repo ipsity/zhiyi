@@ -41,6 +41,7 @@ ERROR_LABELS = {
     "model_refusal": "模型拒绝或过滤输出",
     "empty_response": "响应为空",
     "invalid_api_response": "API 响应格式无效",
+    "invalid_protected_repair": "占位符补译缺少片段或额外生成了标记",
     "truncated_response": "输出截断",
     "invalid_batch_json": "批次 JSON 格式错误",
     "missing_batch_item": "批次缺少段落 ID",

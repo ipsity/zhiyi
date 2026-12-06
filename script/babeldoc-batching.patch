@@ -121,8 +121,8 @@ index b2cfb38..1697607 100644
              prompt, rate_limit_params=rate_limit_params
          )
  
-+    def document_request(self, *args):
-+        return self.translator.document_request(*args)
++    def document_request(self, *args, **kwargs):
++        return self.translator.document_request(*args, **kwargs)
 +
      def regex_compile(self, pattern: str, flags: int = 0) -> int:
          key = (pattern, flags)
@@ -990,14 +990,14 @@ index 4eedfbb..76482c7 100644
                  .map_err(|e| BridgeError::new_err(e.to_string()))
                  .and_then(|runtime| call(&runtime, &progress));
 diff --git a/rust/py_bridge/src/lib.rs b/rust/py_bridge/src/lib.rs
-index 8980450..5e2ca37 100644
+index 8980450..2c1a30b 100644
 --- a/rust/py_bridge/src/lib.rs
 +++ b/rust/py_bridge/src/lib.rs
 @@ -22,6 +22,7 @@ pub mod writer;
  
  #[pymodule]
  fn _rust_il(module: &Bound<'_, PyModule>) -> PyResult<()> {
-+    module.add("ZHIYI_PAGE_BATCHING", 13)?;
++    module.add("ZHIYI_PAGE_BATCHING", 14)?;
      module.add(
          "ParserResourceLimitError",
          module
@@ -1145,7 +1145,7 @@ index a9b948e..d6a80e4 100644
  }
  
 diff --git a/rust/py_bridge/src/translation/llm_only.rs b/rust/py_bridge/src/translation/llm_only.rs
-index 822cc61..8ca58f1 100644
+index 822cc61..95896eb 100644
 --- a/rust/py_bridge/src/translation/llm_only.rs
 +++ b/rust/py_bridge/src/translation/llm_only.rs
 @@ -1,10 +1,11 @@
@@ -1223,7 +1223,7 @@ index 822cc61..8ca58f1 100644
  
  #[derive(Clone)]
  struct Work {
-@@ -46,42 +77,168 @@ struct Work {
+@@ -46,42 +77,187 @@ struct Work {
      local_title_context: Option<(String, String)>,
      inputs: Vec<String>,
      prepare_error: Option<String>,
@@ -1249,6 +1249,7 @@ index 822cc61..8ca58f1 100644
 +type Reply = (String, String, Option<f64>, bool, usize, bool);
 +type SavedRow = (String, String, bool);
 +type Cached = (Vec<Option<(String, bool)>>, Option<String>);
++type RepairPart = (String, Option<usize>, Option<Vec<String>>);
  
 -enum PoolBOutcome {
 -    Done(Option<Output>),
@@ -1271,6 +1272,7 @@ index 822cc61..8ca58f1 100644
 +    prompt: String,
 +    tokens: usize,
 +    output: Option<usize>,
++    repair_layout: Option<Vec<String>>,
 +    request_id: Option<usize>,
 +    attempts: u32,
 +    queued_at: Instant,
@@ -1287,6 +1289,7 @@ index 822cc61..8ca58f1 100644
 +            prompt,
 +            tokens,
 +            output,
++            repair_layout: None,
 +            request_id: None,
 +            attempts: 0,
 +            queued_at: now,
@@ -1301,6 +1304,22 @@ index 822cc61..8ca58f1 100644
 +        let tokens = work.batch.token_count;
 +        let output = work.output_budget.map(|(initial, _)| initial);
 +        Self::new(Payload::Batch(work), prompt, tokens, output)
++    }
++
++    fn single(id: ParagraphId, index: usize, tokens: usize, part: RepairPart) -> Self {
++        let (prompt, output, repair_layout) = part;
++        let mut task = Self::new(
++            Payload::Single {
++                id,
++                path: vec![index],
++                can_split: repair_layout.is_none(),
++            },
++            prompt,
++            tokens,
++            output,
++        );
++        task.repair_layout = repair_layout;
++        task
 +    }
 +}
 +
@@ -1419,7 +1438,7 @@ index 822cc61..8ca58f1 100644
  }
  
  fn py_error(error: impl std::fmt::Display) -> PyErr {
-@@ -174,34 +331,12 @@ pub(crate) fn materialize_applied_paragraph(
+@@ -174,34 +350,12 @@ pub(crate) fn materialize_applied_paragraph(
      }
  }
  
@@ -1455,7 +1474,7 @@ index 822cc61..8ca58f1 100644
  ) -> PyResult<(Py<PyTuple>, Py<PyDict>)> {
      let args = PyTuple::new(py, [text])?.unbind();
      let params = PyDict::new(py);
-@@ -209,6 +344,9 @@ fn request_args(
+@@ -209,6 +363,9 @@ fn request_args(
      if json_mode {
          params.set_item("request_json_mode", true)?;
      }
@@ -1465,7 +1484,7 @@ index 822cc61..8ca58f1 100644
      let kwargs = PyDict::new(py);
      kwargs.set_item("rate_limit_params", params)?;
      Ok((args, kwargs.unbind()))
-@@ -221,6 +359,7 @@ fn pages_and_jobs(
+@@ -221,6 +378,7 @@ fn pages_and_jobs(
      patterns: &ordinary_stage::PlaceholderPatterns,
      allow_rich: bool,
      min_text_length: usize,
@@ -1473,7 +1492,7 @@ index 822cc61..8ca58f1 100644
      mapper: &FontMapperHandle,
  ) -> PyResult<(
      Vec<Vec<stage::ParagraphFacts>>,
-@@ -239,6 +378,7 @@ fn pages_and_jobs(
+@@ -239,6 +397,7 @@ fn pages_and_jobs(
          allow_rich,
          min_text_length,
          true,
@@ -1481,7 +1500,7 @@ index 822cc61..8ca58f1 100644
          mapper,
      )?;
      let mut pages = page_lengths
-@@ -246,6 +386,7 @@ fn pages_and_jobs(
+@@ -246,6 +405,7 @@ fn pages_and_jobs(
          .map(|length| vec![None; *length])
          .collect::<Vec<Vec<Option<stage::ParagraphFacts>>>>();
      for job in &jobs {
@@ -1489,7 +1508,7 @@ index 822cc61..8ca58f1 100644
          pages[job.page][job.paragraph] = Some(stage::ParagraphFacts {
              debug_id: job.debug_id.clone(),
              unicode: job.unicode_present.then(|| job.text.clone()),
-@@ -255,6 +396,8 @@ fn pages_and_jobs(
+@@ -255,6 +415,8 @@ fn pages_and_jobs(
              placeholder_only: job.placeholder_only,
              invisible_metadata: job.invisible_metadata,
              box_y2: job.box_y2,
@@ -1498,7 +1517,7 @@ index 822cc61..8ca58f1 100644
              title: job.title_paragraph,
          });
      }
-@@ -294,13 +437,35 @@ pub fn process(
+@@ -294,13 +456,35 @@ pub fn process(
      config: &Bound<'_, PyAny>,
      shared_context: &Bound<'_, PyAny>,
      mapper: &FontMapperHandle,
@@ -1536,7 +1555,7 @@ index 822cc61..8ca58f1 100644
      let root = crate::shared_context::root_from_handle(shared_context)?;
      let initial_first = root.first_paragraph().map(|title| {
          (
-@@ -343,6 +508,7 @@ pub fn process(
+@@ -343,6 +527,7 @@ pub fn process(
          &patterns,
          !disable_rich,
          min_length,
@@ -1544,7 +1563,7 @@ index 822cc61..8ca58f1 100644
          mapper,
      )?;
      let first_title = jobs.iter().find(|job| job.title_paragraph).map(|job| {
-@@ -398,10 +564,31 @@ pub fn process(
+@@ -398,10 +583,31 @@ pub fn process(
      for job in jobs {
          by_id.insert((job.page, job.paragraph), job);
      }
@@ -1578,7 +1597,7 @@ index 822cc61..8ca58f1 100644
          let work_jobs = batch
              .paragraphs
              .iter()
-@@ -409,19 +596,10 @@ pub fn process(
+@@ -409,19 +615,10 @@ pub fn process(
              .collect::<Vec<_>>();
          let mut inputs = Vec::new();
          let mut json_items = Vec::new();
@@ -1602,7 +1621,7 @@ index 822cc61..8ca58f1 100644
                  continue;
              }
              let label = job.layout_label.clone();
-@@ -430,16 +608,28 @@ pub fn process(
+@@ -430,16 +627,28 @@ pub fn process(
                  .flatten();
              inputs.push(input.text.clone());
              json_items.push((input.text.clone(), label, hint));
@@ -1635,7 +1654,7 @@ index 822cc61..8ca58f1 100644
              (
                  first.and_then(|job| job.title.as_ref()),
                  last.and_then(|job| job.local_title.as_ref()),
-@@ -457,137 +647,275 @@ pub fn process(
+@@ -457,137 +666,275 @@ pub fn process(
              title,
              local_title,
              &glossaries,
@@ -2015,7 +2034,7 @@ index 822cc61..8ca58f1 100644
              let progress = progress_run
                  .start(
                      monitor,
-@@ -596,461 +924,792 @@ pub fn process(
+@@ -596,461 +943,792 @@ pub fn process(
                      Duration::from_millis(30),
                  )
                  .map_err(ProgressError::into_python)?;
@@ -2211,8 +2230,8 @@ index 822cc61..8ca58f1 100644
 +                        match Python::attach(|py| {
 +                            engine
 +                                .bind(py)
-+                                .call_method1("document_single_parts", (&prompt,))?
-+                                .extract::<Vec<(String, Option<usize>)>>()
++                                .call_method1("document_repair_parts", (&prompt, 0))?
++                                .extract::<Vec<RepairPart>>()
 +                        }) {
 +                            Ok(parts) => parts,
 +                            Err(error)
@@ -2225,7 +2244,7 @@ index 822cc61..8ca58f1 100644
 +                            Err(error) => return Err(error),
 +                        }
 +                    } else {
-+                        vec![(prompt.clone(), None)]
++                        vec![(prompt.clone(), None, None)]
 +                    };
 +                    if parts.is_empty() {
 +                        return Ok(Some("Single-paragraph prompt produced no fragments".into()));
@@ -2262,16 +2281,12 @@ index 822cc61..8ca58f1 100644
 -                                let raw = Python::attach(|py| {
 -                                    value
 +                    let pending = parts.len();
-+                    for (index, (part, output)) in parts.into_iter().enumerate() {
-+                        queue.push_back(Queued::new(
-+                            Payload::Single {
-+                                id,
-+                                path: vec![index],
-+                                can_split: true,
-+                            },
-+                            part,
++                    for (index, part) in parts.into_iter().enumerate() {
++                        queue.push_back(Queued::single(
++                            id,
++                            index,
 +                            count(&input.text).div_ceil(pending),
-+                            output,
++                            part,
 +                        ));
 +                    }
 +                    singles.insert(
@@ -2601,7 +2616,14 @@ index 822cc61..8ca58f1 100644
 +                                            permit.clone_ref(py),
 +                                        ),
 +                                    )?;
-+                                    Ok(("document_request", args, None, Some(permit)))
++                                    let kwargs = if let Some(layout) = &task.repair_layout {
++                                        let kwargs = PyDict::new(py);
++                                        kwargs.set_item("repair_layout", layout)?;
++                                        Some(kwargs.unbind())
++                                    } else {
++                                        None
++                                    };
++                                    Ok(("document_request", args, kwargs, Some(permit)))
 +                                } else {
 +                                    let (args, kwargs) =
 +                                        request_args(py, &task.prompt, task.tokens, batch, None)?;
@@ -2843,7 +2865,7 @@ index 822cc61..8ca58f1 100644
 +                                }
                              }
 -                            slot.llm_translate_trackers.push(llm_tracker);
-                         }
+-                        }
 -                        let matching_outputs = item_outputs
 -                            .iter()
 -                            .filter(|(index, _)| *index == pos)
@@ -2861,7 +2883,7 @@ index 822cc61..8ca58f1 100644
 -                                tracker_index,
 -                            });
 -                            progress.report(1, None).map_err(|e| e.into_python())?;
--                        }
+                         }
 -                        let fallback_times = fallback_indices
 -                            .iter()
 -                            .filter(|index| **index == pos)
@@ -3051,7 +3073,7 @@ index 822cc61..8ca58f1 100644
 +                                            "document_repair_parts",
 +                                            (&state.prompt, repair_attempt),
 +                                        )?
-+                                        .extract::<Vec<(String, Option<usize>)>>()
++                                        .extract::<Vec<RepairPart>>()
 +                                    });
 +                                    match parts {
 +                                        Ok(parts) if !parts.is_empty() => {
@@ -3059,11 +3081,8 @@ index 822cc61..8ca58f1 100644
 +                                            state.failure = None;
 +                                            state.pending = parts.len();
 +                                            let per_part = count(&state.input.text).div_ceil(parts.len());
-+                                            for (index, (part, output)) in parts.into_iter().enumerate() {
-+                                                queue.push_back(Queued::new(
-+                                                    Payload::Single { id, path: vec![index], can_split: true },
-+                                                    part, per_part, output,
-+                                                ));
++                                            for (index, part) in parts.into_iter().enumerate() {
++                                                queue.push_back(Queued::single(id, index, per_part, part));
 +                                            }
 +                                            singles.insert(id, state);
 +                                            if let Some(gate) = gate {
@@ -3222,7 +3241,7 @@ index 822cc61..8ca58f1 100644
      }
  
      let sf_pages = std::mem::take(document.pages_mut());
-@@ -1063,7 +1722,7 @@ pub fn process(
+@@ -1063,7 +1741,7 @@ pub fn process(
              let key = (page_idx, para_idx);
              if let Some(applied) = applied_by_id.remove(&key) {
                  out_paragraphs.push(materialize_applied_paragraph(src_para, applied));
@@ -3231,7 +3250,7 @@ index 822cc61..8ca58f1 100644
                  let outcome = build_passthrough_outcome(
                      src_para.content(),
                      PassthroughReason::Failed {
-@@ -1179,13 +1838,139 @@ pub fn process(
+@@ -1179,13 +1857,139 @@ pub fn process(
          std::fs::write(&tracking_path, result_tracking.to_json()).map_err(py_error)?;
      }
      let tr_doc = document.into_translation(tr_pages);

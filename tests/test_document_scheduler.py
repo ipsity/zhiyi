@@ -7,15 +7,29 @@ from http.server import BaseHTTPRequestHandler
 from http.server import ThreadingHTTPServer
 from threading import Lock
 from threading import Thread
+from unittest.mock import Mock
 
 import pymupdf
 import pytest
 import tiktoken
 from app.services import translation_service as desktop
 from app.services.settings_service import ApiSettings
+from babeldoc.rust_translation_service import RustTranslatorService
 from pdf2zh_next.translator.model_budget import SINGLE_INPUT
 
 _BATCH_INPUT = "## Here is the input:\n\n"
+
+
+@pytest.mark.usefixtures("native_pdf_assets")
+def test_protected_repair_layout_crosses_babeldoc_bridge():
+    translator = Mock()
+    layout = ["before", "{v0}", "after"]
+    service = RustTranslatorService(translator)
+    assert (
+        service.document_request("prompt", repair_layout=layout)
+        is translator.document_request.return_value
+    )
+    translator.document_request.assert_called_once_with("prompt", repair_layout=layout)
 
 
 def _make_document(path, *, replace_last=False):
