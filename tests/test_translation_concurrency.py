@@ -8,7 +8,6 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import httpx
-import openai
 import pytest
 from openai import OpenAI
 from pdf2zh_next.config.model import SettingsModel
