@@ -26,6 +26,7 @@ from rich.logging import RichHandler
 from pdf2zh_next.config.model import SettingsModel
 from pdf2zh_next.const import BABELDOC_SCHEDULER_ABI
 from pdf2zh_next.desktop_assets import use_zh_font_family
+from pdf2zh_next.layout_cache import CachedLayoutModel
 from pdf2zh_next.translation_profile import TranslationProfile
 from pdf2zh_next.translator import get_term_translator
 from pdf2zh_next.translator import get_translator
@@ -204,6 +205,12 @@ def _translate_wrapper(
                     metrics["batch_feedback"] = getattr(
                         config, "_zhiyi_batch_feedback", None
                     )
+                    if isinstance(config.doc_layout_model, CachedLayoutModel):
+                        layout = config.doc_layout_model
+                        metrics["layout_cache"] = {
+                            "hit_pages": layout.hits,
+                            "miss_pages": layout.misses,
+                        }
                 return metrics
 
             async def report_activity():
@@ -680,12 +687,24 @@ def create_babeldoc_config(settings: SettingsModel, file: Path) -> BabelDOCConfi
     term_workers = settings.translation.term_pool_max_workers
     if term_admission is not None:
         term_workers = term_admission.maximum
+    layout_model = None
+    if (
+        settings._layout_staging
+        and settings._document_checkpoint
+        and not settings.basic.debug
+    ):
+        layout_model = CachedLayoutModel(
+            settings._document_checkpoint.with_suffix(".layouts"),
+            settings._layout_staging,
+            settings._layout_fingerprint,
+            settings.pdf.max_pages_per_part,
+        )
     babeldoc_config = config_type(
         input_file=file,
         font=None,
         pages=settings.pdf.pages,
         output_dir=settings.translation.output,
-        doc_layout_model=None,
+        doc_layout_model=layout_model,
         translator=translator,
         debug=settings.basic.debug,
         lang_in=settings.translation.lang_in,

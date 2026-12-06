@@ -132,7 +132,9 @@ def test_error_metrics_are_available_during_run_and_after_failure(
         yield {"type": "error", "error_type": "BabeldocError", "error": "key-secret"}
 
     monkeypatch.setattr(
-        translation_service, "_checkpoint_path", lambda *_: tmp_path / "checkpoint.db"
+        translation_service,
+        "_checkpoint_and_layout_key",
+        lambda *_: (tmp_path / "checkpoint.db", "same-pdf"),
     )
     monkeypatch.setattr(translation_service, "do_translate_async_stream", stream)
 

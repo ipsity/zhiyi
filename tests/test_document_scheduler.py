@@ -192,7 +192,11 @@ def test_document_queue_repairs_and_resumes_actual_pdf(tmp_path, monkeypatch):
                 assert "译文" in "".join(page.get_text() for page in output)
         return events[-1]["stats"]["passes"][0]
 
-    monkeypatch.setattr(desktop, "_checkpoint_path", lambda *_: tmp_path / "run.sqlite")
+    monkeypatch.setattr(
+        desktop,
+        "_checkpoint_and_layout_key",
+        lambda file, _settings: (tmp_path / "run.sqlite", file.name),
+    )
     glossary = tmp_path / "terms.csv"
     glossary.write_text(
         "source,target\nexperiment,experimental trial\n", encoding="utf-8"

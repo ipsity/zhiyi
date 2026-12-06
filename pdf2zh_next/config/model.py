@@ -195,6 +195,8 @@ class SettingsModel(BaseModel):
 
     _document_checkpoint: Path | None = None
     _paragraph_report: Path | None = None
+    _layout_staging: Path | None = None
+    _layout_fingerprint: str | None = None
     _fixed_translation_concurrency: int | None = None
 
     config_file: str | None = Field(

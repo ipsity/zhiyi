@@ -24,6 +24,7 @@ from pdf2zh_next.config.model import TranslationSettings
 from pdf2zh_next.config.translate_engine_model import OpenAICompatibleSettings
 from pdf2zh_next.const import DEFAULT_CONFIG_DIR
 from pdf2zh_next.high_level import do_translate_async_stream
+from pdf2zh_next.layout_cache import capture_layouts
 from pdf2zh_next.translator.document_checkpoint import DocumentCheckpoint
 from pdf2zh_next.translator.model_budget import ModelBudget
 from pdf2zh_next.translator.rate_limiter.adaptive import MAX_ADAPTIVE_REQUESTS
@@ -32,16 +33,21 @@ from pdf2zh_next.translator.translator_impl.openai import rejected_option
 logger = logging.getLogger(__name__)
 
 
-def _checkpoint_path(pdf_file, settings):
+def _checkpoint_and_layout_key(pdf_file, settings):
     with pdf_file.open("rb") as source:
         fingerprint = hashlib.file_digest(source, "sha256")
+    layout_fingerprint = fingerprint.copy()
+    layout_fingerprint.update(settings.pdf.model_dump_json().encode())
     fingerprint.update(
         settings.translate_engine_settings.model_dump_json(
             exclude={"openai_api_key", "openai_compatible_api_key"}
         ).encode()
     )
     fingerprint.update(_checkpoint_options(settings.translation).encode())
-    return DEFAULT_CONFIG_DIR / "checkpoints" / (fingerprint.hexdigest() + ".sqlite3")
+    return (
+        DEFAULT_CONFIG_DIR / "checkpoints" / (fingerprint.hexdigest() + ".sqlite3"),
+        layout_fingerprint.hexdigest(),
+    )
 
 
 def _checkpoint_options(translation):
@@ -281,16 +287,25 @@ class TranslationService:
             phase = "input_or_checkpoint_error"
             try:
                 settings.translation.output = str(output_directory)
-                settings._document_checkpoint = await asyncio.to_thread(
-                    _checkpoint_path, pdf_file, settings
+                (
+                    settings._document_checkpoint,
+                    settings._layout_fingerprint,
+                ) = await asyncio.to_thread(
+                    _checkpoint_and_layout_key, pdf_file, settings
                 )
                 checkpoint = DocumentCheckpoint(settings._document_checkpoint)
-                with TemporaryDirectory(
-                    dir=output_directory, prefix=".zhiyi-"
-                ) as folder:
+                with (
+                    TemporaryDirectory(
+                        dir=output_directory, prefix=".zhiyi-"
+                    ) as folder,
+                    capture_layouts(
+                        checkpoint.path.with_suffix(".layouts"), Path(folder) / "layout"
+                    ) as layout_complete,
+                ):
                     stage = Path(folder)
                     settings.translation.output = folder
                     settings._paragraph_report = stage / "translate_tracking.json"
+                    settings._layout_staging = stage / "layout"
                     finish = None
                     phase = "translation_error"
                     async with aclosing(
@@ -379,6 +394,8 @@ class TranslationService:
                         pending=len(pending),
                         status=outcome["type"],
                     )
+                    if not pending:
+                        layout_complete()
                     yield outcome
             except asyncio.CancelledError:
                 await self._record_metrics(
