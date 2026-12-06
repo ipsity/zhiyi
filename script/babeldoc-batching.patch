@@ -615,6 +615,101 @@ index d004de2..bf9d6c5 100644
                  })
                  .collect();
              V::Object(vec![("paragraph".into(), V::Array(paragraphs))])
+@@ -579,1 +962,32 @@
+-pub fn interpret_response(
++pub fn quality_rejection(
++    source_text: &str,
++    translated_text: &str,
++    disable_same_text_fallback: bool,
++) -> Option<String> {
++    let translated = collapse_punctuation(translated_text);
++    let source = collapse_punctuation(source_text);
++    let in_tokens = count_tokens(&source);
++    let out_tokens = count_tokens(&translated);
++    let same_as_input = !disable_same_text_fallback && source == translated && in_tokens > 10;
++    let too_long_or_short = in_tokens == 0
++        || !(0.3 < out_tokens as f64 / in_tokens as f64
++            && (out_tokens as f64 / in_tokens as f64) < 3.0);
++    if same_as_input {
++        return Some("Translation result is the same as input, fallback.".into());
++    }
++    if too_long_or_short {
++        return Some(format!(
++            "Translation result is too long or too short. Input: {in_tokens}, Output: {out_tokens}"
++        ));
++    }
++    if !disable_same_text_fallback && in_tokens > 20 {
++        if let Some(distance) = levenshtein_distance_at_most(source_text, &translated, 4) {
++            return Some(format!(
++                "Translation result edit distance is too small. distance: {distance}, input: {source_text}, output: {translated}"
++            ));
++        }
++    }
++    None
++}
++
++pub fn interpret_response(
+@@ -743,44 +1157,15 @@
+-        let translated = output_text(&output).unwrap();
+-        let translated = collapse_punctuation(&translated);
+-        let source = collapse_punctuation(&inputs[index]);
+-        let in_tokens = count_tokens(&source);
+-        let out_tokens = count_tokens(&translated);
+-        let same_as_input = !disable_same_text_fallback && source == translated && in_tokens > 10;
+-        let too_long_or_short = in_tokens == 0
+-            || !(0.3 < out_tokens as f64 / in_tokens as f64
+-                && (out_tokens as f64 / in_tokens as f64) < 3.0);
+-        let edit_distance = if !disable_same_text_fallback
+-            && !same_as_input
+-            && !too_long_or_short
+-            && in_tokens > 20
+-        {
+-            levenshtein_distance_at_most(&inputs[index], &translated, 4)
+-        } else {
+-            None
+-        };
+-        let too_similar = edit_distance.is_some();
+-        let valid = !same_as_input && !too_long_or_short && !too_similar;
+-        if valid {
+-            ok_count += 1;
+-            items.push(InterpretedItem {
+-                id: index,
+-                output: translated,
+-                input_index: index,
+-            });
+-        } else if same_as_input {
+-            fallback_count += 1;
+-            fallback_indices.push(index);
+-            fallback_errors.push((
+-                index,
+-                "Translation result is the same as input, fallback.".into(),
+-                true,
+-            ));
+-        } else if too_long_or_short {
+-            fallback_count += 1;
+-            fallback_indices.push(index);
+-            fallback_errors.push((index, format!("Translation result is too long or too short. Input: {in_tokens}, Output: {out_tokens}"), true));
+-        } else if let Some(distance) = edit_distance {
+-            fallback_count += 1;
+-            fallback_indices.push(index);
+-            fallback_errors.push((index, format!("Translation result edit distance is too small. distance: {distance}, input: {}, output: {translated}", inputs[index]), true));
+-        }
++        let translated = collapse_punctuation(&output_text(&output).unwrap());
++        if let Some(error) =
++            quality_rejection(&inputs[index], &translated, disable_same_text_fallback)
++        {
++            fallback_count += 1;
++            fallback_indices.push(index);
++            fallback_errors.push((index, error, true));
++        } else {
++            ok_count += 1;
++            items.push(InterpretedItem {
++                id: index,
++                output: translated,
++                input_index: index,
++            });
++        }
+
 @@ -854,4 +1237,3 @@ fn collapse_punctuation(value: &str) -> String {
      }
      out
@@ -639,6 +734,56 @@ index a3f2f22..43ffe04 100644
  };
  
  use super::python_semantics::{PythonJsonValue, json_dumps};
+@@ -317,22 +317,26 @@
+-    let mut all_full = true;
+-    let mut patterns = Vec::new();
+-    let (token_patterns, allowed) = placeholder_cleanup_data(input);
+-    for item in &input.placeholders {
+-        match item {
+-            InputPlaceholder::Formula(formula) => {
+-                let pattern = regex.compile(&format!("({})", formula.pattern), true)?;
+-                if regex.find_all(pattern, output)?.is_empty() {
+-                    all_full = false;
+-                }
+-                patterns.push(format!("({})", formula.pattern));
+-            }
+-            InputPlaceholder::Rich(rich) => {
+-                let joined = format!("({}.*?{})", rich.left_pattern, rich.right_pattern);
+-                let pattern = regex.compile(&joined, true)?;
+-                if regex.find_all(pattern, output)?.is_empty() {
+-                    all_full = false;
+-                }
+-                patterns.push(joined);
+-            }
+-        }
+-    }
++    let mut all_full = true;
++    let mut patterns = Vec::new();
++    let mut positions = Vec::with_capacity(input.placeholders.len());
++    let (token_patterns, allowed) = placeholder_cleanup_data(input);
++    for item in &input.placeholders {
++        let pattern_text = match item {
++            InputPlaceholder::Formula(formula) => format!("({})", formula.pattern),
++            InputPlaceholder::Rich(rich) => {
++                format!("({}.*?{})", rich.left_pattern, rich.right_pattern)
++            }
++        };
++        let pattern = regex.compile(&pattern_text, true)?;
++        let matches = regex.find_all(pattern, output)?;
++        if matches.len() != 1 {
++            all_full = false;
++        }
++        if let Some(found) = matches.first() {
++            positions.push(found.start);
++        }
++        patterns.push(pattern_text);
++    }
++    if positions.len() != input.placeholders.len()
++        || positions.windows(2).any(|pair| pair[0] >= pair[1])
++    {
++        all_full = false;
++    }
+
 @@ -611,6 +611,7 @@ pub struct ParagraphTracking {
      pub llm_translate_trackers: Vec<LlmTracking>,
      pub multi_paragraph_id: Option<usize>,
@@ -3264,156 +3409,6 @@ index 822cc61..cda103f 100644
 +    }
 +}
 
-diff --git a/rust/pipeline_stages/src/translation/llm_only.rs b/rust/pipeline_stages/src/translation/llm_only.rs
---- a/rust/pipeline_stages/src/translation/llm_only.rs
-+++ b/rust/pipeline_stages/src/translation/llm_only.rs
-@@ -579,1 +579,32 @@
--pub fn interpret_response(
-+pub fn quality_rejection(
-+    source_text: &str,
-+    translated_text: &str,
-+    disable_same_text_fallback: bool,
-+) -> Option<String> {
-+    let translated = collapse_punctuation(translated_text);
-+    let source = collapse_punctuation(source_text);
-+    let in_tokens = count_tokens(&source);
-+    let out_tokens = count_tokens(&translated);
-+    let same_as_input = !disable_same_text_fallback && source == translated && in_tokens > 10;
-+    let too_long_or_short = in_tokens == 0
-+        || !(0.3 < out_tokens as f64 / in_tokens as f64
-+            && (out_tokens as f64 / in_tokens as f64) < 3.0);
-+    if same_as_input {
-+        return Some("Translation result is the same as input, fallback.".into());
-+    }
-+    if too_long_or_short {
-+        return Some(format!(
-+            "Translation result is too long or too short. Input: {in_tokens}, Output: {out_tokens}"
-+        ));
-+    }
-+    if !disable_same_text_fallback && in_tokens > 20 {
-+        if let Some(distance) = levenshtein_distance_at_most(source_text, &translated, 4) {
-+            return Some(format!(
-+                "Translation result edit distance is too small. distance: {distance}, input: {source_text}, output: {translated}"
-+            ));
-+        }
-+    }
-+    None
-+}
-+
-+pub fn interpret_response(
-@@ -743,44 +774,15 @@
--        let translated = output_text(&output).unwrap();
--        let translated = collapse_punctuation(&translated);
--        let source = collapse_punctuation(&inputs[index]);
--        let in_tokens = count_tokens(&source);
--        let out_tokens = count_tokens(&translated);
--        let same_as_input = !disable_same_text_fallback && source == translated && in_tokens > 10;
--        let too_long_or_short = in_tokens == 0
--            || !(0.3 < out_tokens as f64 / in_tokens as f64
--                && (out_tokens as f64 / in_tokens as f64) < 3.0);
--        let edit_distance = if !disable_same_text_fallback
--            && !same_as_input
--            && !too_long_or_short
--            && in_tokens > 20
--        {
--            levenshtein_distance_at_most(&inputs[index], &translated, 4)
--        } else {
--            None
--        };
--        let too_similar = edit_distance.is_some();
--        let valid = !same_as_input && !too_long_or_short && !too_similar;
--        if valid {
--            ok_count += 1;
--            items.push(InterpretedItem {
--                id: index,
--                output: translated,
--                input_index: index,
--            });
--        } else if same_as_input {
--            fallback_count += 1;
--            fallback_indices.push(index);
--            fallback_errors.push((
--                index,
--                "Translation result is the same as input, fallback.".into(),
--                true,
--            ));
--        } else if too_long_or_short {
--            fallback_count += 1;
--            fallback_indices.push(index);
--            fallback_errors.push((index, format!("Translation result is too long or too short. Input: {in_tokens}, Output: {out_tokens}"), true));
--        } else if let Some(distance) = edit_distance {
--            fallback_count += 1;
--            fallback_indices.push(index);
--            fallback_errors.push((index, format!("Translation result edit distance is too small. distance: {distance}, input: {}, output: {translated}", inputs[index]), true));
--        }
-+        let translated = collapse_punctuation(&output_text(&output).unwrap());
-+        if let Some(error) =
-+            quality_rejection(&inputs[index], &translated, disable_same_text_fallback)
-+        {
-+            fallback_count += 1;
-+            fallback_indices.push(index);
-+            fallback_errors.push((index, error, true));
-+        } else {
-+            ok_count += 1;
-+            items.push(InterpretedItem {
-+                id: index,
-+                output: translated,
-+                input_index: index,
-+            });
-+        }
-
-diff --git a/rust/pipeline_stages/src/translation/ordinary.rs b/rust/pipeline_stages/src/translation/ordinary.rs
---- a/rust/pipeline_stages/src/translation/ordinary.rs
-+++ b/rust/pipeline_stages/src/translation/ordinary.rs
-@@ -317,22 +317,26 @@
--    let mut all_full = true;
--    let mut patterns = Vec::new();
--    let (token_patterns, allowed) = placeholder_cleanup_data(input);
--    for item in &input.placeholders {
--        match item {
--            InputPlaceholder::Formula(formula) => {
--                let pattern = regex.compile(&format!("({})", formula.pattern), true)?;
--                if regex.find_all(pattern, output)?.is_empty() {
--                    all_full = false;
--                }
--                patterns.push(format!("({})", formula.pattern));
--            }
--            InputPlaceholder::Rich(rich) => {
--                let joined = format!("({}.*?{})", rich.left_pattern, rich.right_pattern);
--                let pattern = regex.compile(&joined, true)?;
--                if regex.find_all(pattern, output)?.is_empty() {
--                    all_full = false;
--                }
--                patterns.push(joined);
--            }
--        }
--    }
-+    let mut all_full = true;
-+    let mut patterns = Vec::new();
-+    let mut positions = Vec::with_capacity(input.placeholders.len());
-+    let (token_patterns, allowed) = placeholder_cleanup_data(input);
-+    for item in &input.placeholders {
-+        let pattern_text = match item {
-+            InputPlaceholder::Formula(formula) => format!("({})", formula.pattern),
-+            InputPlaceholder::Rich(rich) => {
-+                format!("({}.*?{})", rich.left_pattern, rich.right_pattern)
-+            }
-+        };
-+        let pattern = regex.compile(&pattern_text, true)?;
-+        let matches = regex.find_all(pattern, output)?;
-+        if matches.len() != 1 {
-+            all_full = false;
-+        }
-+        if let Some(found) = matches.first() {
-+            positions.push(found.start);
-+        }
-+        patterns.push(pattern_text);
-+    }
-+    if positions.len() != input.placeholders.len()
-+        || positions.windows(2).any(|pair| pair[0] >= pair[1])
-+    {
-+        all_full = false;
-+    }
 diff --git a/rust/py_bridge/src/translation/ordinary.rs b/rust/py_bridge/src/translation/ordinary.rs
 index b902725..5d4c350 100644
 --- a/rust/py_bridge/src/translation/ordinary.rs
