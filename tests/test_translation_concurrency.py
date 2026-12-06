@@ -504,8 +504,10 @@ def test_transient_error_retries_until_success_after_more_than_three_attempts(
         )
 
     monkeypatch.setattr(httpx.Client, "send", send)
-    monkeypatch.setattr("pdf2zh_next.translator.translator_impl.openai.random.uniform",
-                        lambda _low, _high: 1.0)
+    monkeypatch.setattr(
+        "pdf2zh_next.translator.translator_impl.openai.random.SystemRandom.uniform",
+        lambda *_args: 1.0,
+    )
     monkeypatch.setattr(translator.admission, "wait_for_retry", delays.append)
     with translator.client:
         assert translator.translate("transient-error-test", ignore_cache=True) == "译文"
@@ -541,8 +543,10 @@ def test_local_retry_does_not_hold_the_http_slot_or_stop_dispatch(monkeypatch, s
         )
 
     monkeypatch.setattr(httpx.Client, "send", send)
-    monkeypatch.setattr("pdf2zh_next.translator.translator_impl.openai.random.uniform",
-                        lambda _low, _high: 1.0)
+    monkeypatch.setattr(
+        "pdf2zh_next.translator.translator_impl.openai.random.SystemRandom.uniform",
+        lambda *_args: 1.0,
+    )
     monkeypatch.setattr(gate, "wait_for_retry", pause)
     with translator.client, ThreadPoolExecutor(2) as executor:
         try:
@@ -585,7 +589,7 @@ def test_unscoped_429_burst_is_promoted_to_shared_cooldown(monkeypatch):
 
 
 def test_quota_window_reserves_in_flight_token_cost(monkeypatch):
-    _manual_clock(monkeypatch)
+    clock = _manual_clock(monkeypatch)
     gate = AdaptiveLimiter()
     gate.release(
         gate.acquire(),

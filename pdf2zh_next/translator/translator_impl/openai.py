@@ -474,7 +474,7 @@ class OpenAITranslator(BaseTranslator):
                 headers = getattr(getattr(error, "response", None), "headers", None)
                 retry_after = _retry_after(headers) if headers is not None else None
                 base = min(60, 1 << min(attempt, 6))
-                delay = max(base * random.uniform(0.8, 1.2), retry_after or 0)
+                delay = max(base * random.SystemRandom().uniform(0.8, 1.2), retry_after or 0)
                 self.admission.wait_for_retry(delay)
                 attempt += 1
 
