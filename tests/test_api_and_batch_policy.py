@@ -116,12 +116,12 @@ def test_batch_truncation_widens_only_within_the_planned_ceiling():
 
 def test_document_admission_only_limits_concurrency():
     gate = AdaptiveLimiter(2, fixed=True)
-    first, delay = gate.try_start(80000)
+    first, delay = gate.try_start()
     assert first is not None and delay == 0
-    assert gate.try_start(30000)[0] is not None
-    assert gate.try_start(1)[0] is None
-    gate.release(first, status=200, reserved_tokens=80000)
-    assert gate.try_start(30000)[0] is not None
+    assert gate.try_start()[0] is not None
+    assert gate.try_start()[0] is None
+    gate.release(first, status=200)
+    assert gate.try_start()[0] is not None
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Requires Windows DPAPI")

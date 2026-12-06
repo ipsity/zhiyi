@@ -4,6 +4,8 @@ __config_file_version__ = "3"
 
 from pathlib import Path
 
+BABELDOC_SCHEDULER_ABI = 12
+
 # Constants for configuration paths
 DEFAULT_CONFIG_DIR = Path("~/.config/pdf2zh").expanduser()
 DEFAULT_CONFIG_DIR.mkdir(parents=True, exist_ok=True)

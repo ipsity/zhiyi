@@ -141,7 +141,7 @@ index fb2dd86..fdfb58e 100644
  
  [patch.crates-io]
 diff --git a/rust/pipeline_stages/src/translation/llm_only.rs b/rust/pipeline_stages/src/translation/llm_only.rs
-index d004de2..bf9d6c5 100644
+index d004de2..57beabd 100644
 --- a/rust/pipeline_stages/src/translation/llm_only.rs
 +++ b/rust/pipeline_stages/src/translation/llm_only.rs
 @@ -27,6 +27,7 @@ pub fn render_batch_prompt(
@@ -615,13 +615,107 @@ index d004de2..bf9d6c5 100644
                  })
                  .collect();
              V::Object(vec![("paragraph".into(), V::Array(paragraphs))])
-@@ -854,4 +1237,3 @@ fn collapse_punctuation(value: &str) -> String {
+@@ -576,6 +959,37 @@ fn output_text(value: &V) -> Option<String> {
+ 
+ /// Mirrors the dict-comprehension followed by the per-result try/except/finally
+ /// structure. The caller applies the returned texts and queues fallback jobs.
++pub fn quality_rejection(
++    source_text: &str,
++    translated_text: &str,
++    disable_same_text_fallback: bool,
++) -> Option<String> {
++    let translated = collapse_punctuation(translated_text);
++    let source = collapse_punctuation(source_text);
++    let in_tokens = count_tokens(&source);
++    let out_tokens = count_tokens(&translated);
++    let same_as_input = !disable_same_text_fallback && source == translated && in_tokens > 10;
++    let too_long_or_short = in_tokens == 0
++        || !(0.3 < out_tokens as f64 / in_tokens as f64
++            && (out_tokens as f64 / in_tokens as f64) < 3.0);
++    if same_as_input {
++        return Some("Translation result is the same as input, fallback.".into());
++    }
++    if too_long_or_short {
++        return Some(format!(
++            "Translation result is too long or too short. Input: {in_tokens}, Output: {out_tokens}"
++        ));
++    }
++    if !disable_same_text_fallback && in_tokens > 20 {
++        if let Some(distance) = levenshtein_distance_at_most(source_text, &translated, 4) {
++            return Some(format!(
++                "Translation result edit distance is too small. distance: {distance}, input: {source_text}, output: {translated}"
++            ));
++        }
++    }
++    None
++}
++
+ pub fn interpret_response(
+     response: &str,
+     inputs: &[String],
+@@ -740,49 +1154,20 @@ pub fn interpret_response(
+             fallback_indices.push(index);
+             continue;
+         }
+-        let translated = output_text(&output).unwrap();
+-        let translated = collapse_punctuation(&translated);
+-        let source = collapse_punctuation(&inputs[index]);
+-        let in_tokens = count_tokens(&source);
+-        let out_tokens = count_tokens(&translated);
+-        let same_as_input = !disable_same_text_fallback && source == translated && in_tokens > 10;
+-        let too_long_or_short = in_tokens == 0
+-            || !(0.3 < out_tokens as f64 / in_tokens as f64
+-                && (out_tokens as f64 / in_tokens as f64) < 3.0);
+-        let edit_distance = if !disable_same_text_fallback
+-            && !same_as_input
+-            && !too_long_or_short
+-            && in_tokens > 20
++        let translated = collapse_punctuation(&output_text(&output).unwrap());
++        if let Some(error) =
++            quality_rejection(&inputs[index], &translated, disable_same_text_fallback)
+         {
+-            levenshtein_distance_at_most(&inputs[index], &translated, 4)
++            fallback_count += 1;
++            fallback_indices.push(index);
++            fallback_errors.push((index, error, true));
+         } else {
+-            None
+-        };
+-        let too_similar = edit_distance.is_some();
+-        let valid = !same_as_input && !too_long_or_short && !too_similar;
+-        if valid {
+             ok_count += 1;
+             items.push(InterpretedItem {
+                 id: index,
+                 output: translated,
+                 input_index: index,
+             });
+-        } else if same_as_input {
+-            fallback_count += 1;
+-            fallback_indices.push(index);
+-            fallback_errors.push((
+-                index,
+-                "Translation result is the same as input, fallback.".into(),
+-                true,
+-            ));
+-        } else if too_long_or_short {
+-            fallback_count += 1;
+-            fallback_indices.push(index);
+-            fallback_errors.push((index, format!("Translation result is too long or too short. Input: {in_tokens}, Output: {out_tokens}"), true));
+-        } else if let Some(distance) = edit_distance {
+-            fallback_count += 1;
+-            fallback_indices.push(index);
+-            fallback_errors.push((index, format!("Translation result edit distance is too small. distance: {distance}, input: {}, output: {translated}", inputs[index]), true));
+         }
+     }
+     InterpretResult {
+@@ -854,4 +1239,3 @@ fn collapse_punctuation(value: &str) -> String {
      }
      out
  }
 -
 diff --git a/rust/pipeline_stages/src/translation/ordinary.rs b/rust/pipeline_stages/src/translation/ordinary.rs
-index a3f2f22..43ffe04 100644
+index a3f2f22..cb7305c 100644
 --- a/rust/pipeline_stages/src/translation/ordinary.rs
 +++ b/rust/pipeline_stages/src/translation/ordinary.rs
 @@ -10,10 +10,10 @@ use babeldoc_ir::{
@@ -639,7 +733,51 @@ index a3f2f22..43ffe04 100644
  };
  
  use super::python_semantics::{PythonJsonValue, json_dumps};
-@@ -611,6 +611,7 @@ pub struct ParagraphTracking {
+@@ -316,25 +316,29 @@ pub fn parse_output<R: PlaceholderRegex>(
+     }
+     let mut all_full = true;
+     let mut patterns = Vec::new();
++    let mut positions = Vec::with_capacity(input.placeholders.len());
+     let (token_patterns, allowed) = placeholder_cleanup_data(input);
+     for item in &input.placeholders {
+-        match item {
+-            InputPlaceholder::Formula(formula) => {
+-                let pattern = regex.compile(&format!("({})", formula.pattern), true)?;
+-                if regex.find_all(pattern, output)?.is_empty() {
+-                    all_full = false;
+-                }
+-                patterns.push(format!("({})", formula.pattern));
+-            }
++        let pattern_text = match item {
++            InputPlaceholder::Formula(formula) => format!("({})", formula.pattern),
+             InputPlaceholder::Rich(rich) => {
+-                let joined = format!("({}.*?{})", rich.left_pattern, rich.right_pattern);
+-                let pattern = regex.compile(&joined, true)?;
+-                if regex.find_all(pattern, output)?.is_empty() {
+-                    all_full = false;
+-                }
+-                patterns.push(joined);
++                format!("({}.*?{})", rich.left_pattern, rich.right_pattern)
+             }
++        };
++        let pattern = regex.compile(&pattern_text, true)?;
++        let matches = regex.find_all(pattern, output)?;
++        if matches.len() != 1 {
++            all_full = false;
++        }
++        if let Some(found) = matches.first() {
++            positions.push(found.start);
+         }
++        patterns.push(pattern_text);
++    }
++    if positions.len() != input.placeholders.len()
++        || positions.windows(2).any(|pair| pair[0] >= pair[1])
++    {
++        all_full = false;
+     }
+     let combined = regex.compile(&patterns.join("|"), true)?;
+     let mut parts = Vec::new();
+@@ -611,6 +615,7 @@ pub struct ParagraphTracking {
      pub llm_translate_trackers: Vec<LlmTracking>,
      pub multi_paragraph_id: Option<usize>,
      pub multi_paragraph_index: Option<usize>,
@@ -647,7 +785,7 @@ index a3f2f22..43ffe04 100644
  }
  
  #[derive(Clone, Debug, Default, PartialEq, Eq)]
-@@ -621,6 +622,8 @@ pub struct LlmTracking {
+@@ -621,6 +626,8 @@ pub struct LlmTracking {
      pub error_message: String,
      pub placeholder_full_match: bool,
      pub fallback_to_translate: bool,
@@ -656,7 +794,7 @@ index a3f2f22..43ffe04 100644
  }
  
  #[derive(Clone, Debug, Default, PartialEq)]
-@@ -716,7 +719,7 @@ impl TranslationTracking {
+@@ -716,7 +723,7 @@ impl TranslationTracking {
  
  impl LlmTracking {
      pub(crate) fn to_json_value(&self) -> PythonJsonValue {
@@ -665,7 +803,7 @@ index a3f2f22..43ffe04 100644
              ("input".into(), PythonJsonValue::String(self.input.clone())),
              (
                  "output".into(),
-@@ -735,7 +738,20 @@ impl LlmTracking {
+@@ -735,7 +742,20 @@ impl LlmTracking {
                  "fallback_to_translate".into(),
                  PythonJsonValue::Bool(self.fallback_to_translate),
              ),
@@ -687,7 +825,7 @@ index a3f2f22..43ffe04 100644
      }
  }
  
-@@ -1295,4 +1311,3 @@ pub fn skip_translation_to_typesetting(
+@@ -1295,4 +1315,3 @@ pub fn skip_translation_to_typesetting(
          .collect();
      doc.into_typesetting(pages)
  }
@@ -859,7 +997,7 @@ index 8980450..bf9f796 100644
  
  #[pymodule]
  fn _rust_il(module: &Bound<'_, PyModule>) -> PyResult<()> {
-+    module.add("ZHIYI_PAGE_BATCHING", 11)?;
++    module.add("ZHIYI_PAGE_BATCHING", 12)?;
      module.add(
          "ParserResourceLimitError",
          module
@@ -1007,7 +1145,7 @@ index a9b948e..d6a80e4 100644
  }
  
 diff --git a/rust/py_bridge/src/translation/llm_only.rs b/rust/py_bridge/src/translation/llm_only.rs
-index 822cc61..cda103f 100644
+index 822cc61..9500ca7 100644
 --- a/rust/py_bridge/src/translation/llm_only.rs
 +++ b/rust/py_bridge/src/translation/llm_only.rs
 @@ -1,10 +1,11 @@
@@ -1263,7 +1401,7 @@ index 822cc61..cda103f 100644
  }
  
  fn py_error(error: impl std::fmt::Display) -> PyErr {
-@@ -174,34 +294,12 @@ pub(crate) fn materialize_applied_paragraph(
+@@ -174,34 +313,12 @@ pub(crate) fn materialize_applied_paragraph(
      }
  }
  
@@ -1299,7 +1437,7 @@ index 822cc61..cda103f 100644
  ) -> PyResult<(Py<PyTuple>, Py<PyDict>)> {
      let args = PyTuple::new(py, [text])?.unbind();
      let params = PyDict::new(py);
-@@ -209,6 +307,9 @@ fn request_args(
+@@ -209,6 +326,9 @@ fn request_args(
      if json_mode {
          params.set_item("request_json_mode", true)?;
      }
@@ -1309,7 +1447,7 @@ index 822cc61..cda103f 100644
      let kwargs = PyDict::new(py);
      kwargs.set_item("rate_limit_params", params)?;
      Ok((args, kwargs.unbind()))
-@@ -221,6 +322,7 @@ fn pages_and_jobs(
+@@ -221,6 +341,7 @@ fn pages_and_jobs(
      patterns: &ordinary_stage::PlaceholderPatterns,
      allow_rich: bool,
      min_text_length: usize,
@@ -1317,7 +1455,7 @@ index 822cc61..cda103f 100644
      mapper: &FontMapperHandle,
  ) -> PyResult<(
      Vec<Vec<stage::ParagraphFacts>>,
-@@ -239,6 +341,7 @@ fn pages_and_jobs(
+@@ -239,6 +360,7 @@ fn pages_and_jobs(
          allow_rich,
          min_text_length,
          true,
@@ -1325,7 +1463,7 @@ index 822cc61..cda103f 100644
          mapper,
      )?;
      let mut pages = page_lengths
-@@ -246,6 +349,7 @@ fn pages_and_jobs(
+@@ -246,6 +368,7 @@ fn pages_and_jobs(
          .map(|length| vec![None; *length])
          .collect::<Vec<Vec<Option<stage::ParagraphFacts>>>>();
      for job in &jobs {
@@ -1333,7 +1471,7 @@ index 822cc61..cda103f 100644
          pages[job.page][job.paragraph] = Some(stage::ParagraphFacts {
              debug_id: job.debug_id.clone(),
              unicode: job.unicode_present.then(|| job.text.clone()),
-@@ -255,6 +359,8 @@ fn pages_and_jobs(
+@@ -255,6 +378,8 @@ fn pages_and_jobs(
              placeholder_only: job.placeholder_only,
              invisible_metadata: job.invisible_metadata,
              box_y2: job.box_y2,
@@ -1342,7 +1480,7 @@ index 822cc61..cda103f 100644
              title: job.title_paragraph,
          });
      }
-@@ -294,13 +400,35 @@ pub fn process(
+@@ -294,13 +419,35 @@ pub fn process(
      config: &Bound<'_, PyAny>,
      shared_context: &Bound<'_, PyAny>,
      mapper: &FontMapperHandle,
@@ -1380,7 +1518,7 @@ index 822cc61..cda103f 100644
      let root = crate::shared_context::root_from_handle(shared_context)?;
      let initial_first = root.first_paragraph().map(|title| {
          (
-@@ -343,6 +471,7 @@ pub fn process(
+@@ -343,6 +490,7 @@ pub fn process(
          &patterns,
          !disable_rich,
          min_length,
@@ -1388,7 +1526,7 @@ index 822cc61..cda103f 100644
          mapper,
      )?;
      let first_title = jobs.iter().find(|job| job.title_paragraph).map(|job| {
-@@ -398,10 +527,31 @@ pub fn process(
+@@ -398,10 +546,31 @@ pub fn process(
      for job in jobs {
          by_id.insert((job.page, job.paragraph), job);
      }
@@ -1422,7 +1560,7 @@ index 822cc61..cda103f 100644
          let work_jobs = batch
              .paragraphs
              .iter()
-@@ -409,19 +559,10 @@ pub fn process(
+@@ -409,19 +578,10 @@ pub fn process(
              .collect::<Vec<_>>();
          let mut inputs = Vec::new();
          let mut json_items = Vec::new();
@@ -1446,7 +1584,7 @@ index 822cc61..cda103f 100644
                  continue;
              }
              let label = job.layout_label.clone();
-@@ -430,16 +571,28 @@ pub fn process(
+@@ -430,16 +590,28 @@ pub fn process(
                  .flatten();
              inputs.push(input.text.clone());
              json_items.push((input.text.clone(), label, hint));
@@ -1479,7 +1617,7 @@ index 822cc61..cda103f 100644
              (
                  first.and_then(|job| job.title.as_ref()),
                  last.and_then(|job| job.local_title.as_ref()),
-@@ -457,137 +610,275 @@ pub fn process(
+@@ -457,137 +629,275 @@ pub fn process(
              title,
              local_title,
              &glossaries,
@@ -1811,7 +1949,7 @@ index 822cc61..cda103f 100644
 +        .getattr("translator")
 +        .ok()
 +        .filter(|engine| engine.hasattr("document_request").unwrap_or(false))
-+        .map(|engine| engine.getattr("admission").map(|gate| gate.unbind()))
++        .map(|engine| -> PyResult<_> { Ok((engine.getattr("admission")?.unbind(), engine.unbind())) })
 +        .transpose()?;
      let translator_for_regex = translator_service.clone_ref(py);
 -    let counters = (
@@ -1859,7 +1997,7 @@ index 822cc61..cda103f 100644
              let progress = progress_run
                  .start(
                      monitor,
-@@ -596,461 +887,806 @@ pub fn process(
+@@ -596,461 +906,806 @@ pub fn process(
                      Duration::from_millis(30),
                  )
                  .map_err(ProgressError::into_python)?;
@@ -1885,8 +2023,6 @@ index 822cc61..cda103f 100644
 -                        ScheduledWork::Checkpoint => {
 -                            flag.checkpoint()?;
 -                            continue;
--                        }
--                        ScheduledWork::Batch(work) => work,
 +                let mut queue: VecDeque<_> = works
 +                    .into_iter()
 +                    .filter(|work| !work.jobs.is_empty())
@@ -1975,7 +2111,8 @@ index 822cc61..cda103f 100644
 +                            last.has_error = true;
 +                            last.fallback_to_translate = true;
 +                            last.error_message = reason;
-+                        }
+                         }
+-                        ScheduledWork::Batch(work) => work,
 +                    }
 +                    Ok(usable)
 +                };
@@ -2075,19 +2212,6 @@ index 822cc61..cda103f 100644
 +                    };
 +                    if parts.is_empty() {
 +                        return Ok(Some("Single-paragraph prompt produced no fragments".into()));
-+                    }
-+                    let pending = parts.len();
-+                    for (index, (part, output)) in parts.into_iter().enumerate() {
-+                        queue.push_back(Queued::new(
-+                            Payload::Single {
-+                                id,
-+                                path: vec![index],
-+                                can_split: true,
-+                            },
-+                            part,
-+                            count(&input.text).div_ceil(pending),
-+                            output,
-+                        ));
                      }
 -                    let admitted = Arc::clone(&work.admitted);
 -                    let req_flag = flag.clone();
@@ -2120,6 +2244,19 @@ index 822cc61..cda103f 100644
 -                            Ok(Some(value)) => {
 -                                let raw = Python::attach(|py| {
 -                                    value
++                    let pending = parts.len();
++                    for (index, (part, output)) in parts.into_iter().enumerate() {
++                        queue.push_back(Queued::new(
++                            Payload::Single {
++                                id,
++                                path: vec![index],
++                                can_split: true,
++                            },
++                            part,
++                            count(&input.text).div_ceil(pending),
++                            output,
++                        ));
++                    }
 +                    singles.insert(
 +                        id,
 +                        Single {
@@ -2398,7 +2535,7 @@ index 822cc61..cda103f 100644
 -                            progress.report(1, None).map_err(|e| e.into_python())?;
 -                            continue;
 +                        let batch = matches!(task.payload, Payload::Batch(_));
-+                        let (permit, output) = if let Some(gate) = &controller {
++                        let (permit, output) = if let Some(gate) = gate {
 +                            let result = Python::attach(|py| -> PyResult<_> {
 +                                let output = match &task.payload {
 +                                    Payload::Batch(Work { output_budget: Some(budget), .. }) => {
@@ -2872,6 +3009,20 @@ index 822cc61..cda103f 100644
 -                                            tracker_group: indices.1,
 -                                            tracker_index: indices.2,
 -                                        })))
+-                                    }
+-                                    Ok(None) => Ok(PoolBOutcome::Done(None)),
+-                                    Err(crate::callbacks::CallbackError::Python(err)) => {
+-                                        babeldoc_ir::known_wrong!(
+-                                            id = "H1-pool-b-silent",
+-                                            stage = "Translation",
+-                                            summary = "Catches fallback pool_b Python translator exceptions into TranslatorError passthrough without adding a ContentFilterHint or failing the stage",
+-                                            stage2_note = "Surface pool_b TranslatorError outcomes to callers/readers instead of silent source passthrough in M4",
+-                                        );
+-                                        Ok(PoolBOutcome::PythonError {
+-                                            page: job_for_task.page,
+-                                            paragraph: job_for_task.paragraph,
+-                                            message: err.to_string(),
+-                                        })
 +                            if state.finish_part(path, result) {
 +                                let mut state = singles.remove(&id).unwrap();
 +                                let joined = std::mem::take(&mut state.parts)
@@ -2893,20 +3044,6 @@ index 822cc61..cda103f 100644
 +                                    if state.prompt == task.prompt {
 +                                        cache_reply = Some(joined);
                                      }
--                                    Ok(None) => Ok(PoolBOutcome::Done(None)),
--                                    Err(crate::callbacks::CallbackError::Python(err)) => {
--                                        babeldoc_ir::known_wrong!(
--                                            id = "H1-pool-b-silent",
--                                            stage = "Translation",
--                                            summary = "Catches fallback pool_b Python translator exceptions into TranslatorError passthrough without adding a ContentFilterHint or failing the stage",
--                                            stage2_note = "Surface pool_b TranslatorError outcomes to callers/readers instead of silent source passthrough in M4",
--                                        );
--                                        Ok(PoolBOutcome::PythonError {
--                                            page: job_for_task.page,
--                                            paragraph: job_for_task.paragraph,
--                                            message: err.to_string(),
--                                        })
--                                    }
 -                                    Err(crate::callbacks::CallbackError::Bridge(error)) => {
 -                                        Err(py_error(error))
 +                                } else if state.can_repair() && let Some(engine) = engine {
@@ -3082,7 +3219,7 @@ index 822cc61..cda103f 100644
      }
  
      let sf_pages = std::mem::take(document.pages_mut());
-@@ -1063,7 +1669,7 @@ pub fn process(
+@@ -1063,7 +1718,7 @@ pub fn process(
              let key = (page_idx, para_idx);
              if let Some(applied) = applied_by_id.remove(&key) {
                  out_paragraphs.push(materialize_applied_paragraph(src_para, applied));
@@ -3091,7 +3228,7 @@ index 822cc61..cda103f 100644
                  let outcome = build_passthrough_outcome(
                      src_para.content(),
                      PassthroughReason::Failed {
-@@ -1179,13 +1785,129 @@ pub fn process(
+@@ -1179,13 +1834,129 @@ pub fn process(
          std::fs::write(&tracking_path, result_tracking.to_json()).map_err(py_error)?;
      }
      let tr_doc = document.into_translation(tr_pages);
@@ -3229,157 +3366,6 @@ index 822cc61..cda103f 100644
 +        });
 +    }
 +}
-
-diff --git a/rust/pipeline_stages/src/translation/llm_only.rs b/rust/pipeline_stages/src/translation/llm_only.rs
---- a/rust/pipeline_stages/src/translation/llm_only.rs
-+++ b/rust/pipeline_stages/src/translation/llm_only.rs
-@@ -579 +579,32 @@
--pub fn interpret_response(
-+pub fn quality_rejection(
-+    source_text: &str,
-+    translated_text: &str,
-+    disable_same_text_fallback: bool,
-+) -> Option<String> {
-+    let translated = collapse_punctuation(translated_text);
-+    let source = collapse_punctuation(source_text);
-+    let in_tokens = count_tokens(&source);
-+    let out_tokens = count_tokens(&translated);
-+    let same_as_input = !disable_same_text_fallback && source == translated && in_tokens > 10;
-+    let too_long_or_short = in_tokens == 0
-+        || !(0.3 < out_tokens as f64 / in_tokens as f64
-+            && (out_tokens as f64 / in_tokens as f64) < 3.0);
-+    if same_as_input {
-+        return Some("Translation result is the same as input, fallback.".into());
-+    }
-+    if too_long_or_short {
-+        return Some(format!(
-+            "Translation result is too long or too short. Input: {in_tokens}, Output: {out_tokens}"
-+        ));
-+    }
-+    if !disable_same_text_fallback && in_tokens > 20 {
-+        if let Some(distance) = levenshtein_distance_at_most(source_text, &translated, 4) {
-+            return Some(format!(
-+                "Translation result edit distance is too small. distance: {distance}, input: {source_text}, output: {translated}"
-+            ));
-+        }
-+    }
-+    None
-+}
-+
-+pub fn interpret_response(
-@@ -743,44 +774,15 @@
--        let translated = output_text(&output).unwrap();
--        let translated = collapse_punctuation(&translated);
--        let source = collapse_punctuation(&inputs[index]);
--        let in_tokens = count_tokens(&source);
--        let out_tokens = count_tokens(&translated);
--        let same_as_input = !disable_same_text_fallback && source == translated && in_tokens > 10;
--        let too_long_or_short = in_tokens == 0
--            || !(0.3 < out_tokens as f64 / in_tokens as f64
--                && (out_tokens as f64 / in_tokens as f64) < 3.0);
--        let edit_distance = if !disable_same_text_fallback
--            && !same_as_input
--            && !too_long_or_short
--            && in_tokens > 20
--        {
--            levenshtein_distance_at_most(&inputs[index], &translated, 4)
--        } else {
--            None
--        };
--        let too_similar = edit_distance.is_some();
--        let valid = !same_as_input && !too_long_or_short && !too_similar;
--        if valid {
--            ok_count += 1;
--            items.push(InterpretedItem {
--                id: index,
--                output: translated,
--                input_index: index,
--            });
--        } else if same_as_input {
--            fallback_count += 1;
--            fallback_indices.push(index);
--            fallback_errors.push((
--                index,
--                "Translation result is the same as input, fallback.".into(),
--                true,
--            ));
--        } else if too_long_or_short {
--            fallback_count += 1;
--            fallback_indices.push(index);
--            fallback_errors.push((index, format!("Translation result is too long or too short. Input: {in_tokens}, Output: {out_tokens}"), true));
--        } else if let Some(distance) = edit_distance {
--            fallback_count += 1;
--            fallback_indices.push(index);
--            fallback_errors.push((index, format!("Translation result edit distance is too small. distance: {distance}, input: {}, output: {translated}", inputs[index]), true));
--        }
-+        let translated = collapse_punctuation(&output_text(&output).unwrap());
-+        if let Some(error) =
-+            quality_rejection(&inputs[index], &translated, disable_same_text_fallback)
-+        {
-+            fallback_count += 1;
-+            fallback_indices.push(index);
-+            fallback_errors.push((index, error, true));
-+        } else {
-+            ok_count += 1;
-+            items.push(InterpretedItem {
-+                id: index,
-+                output: translated,
-+                input_index: index,
-+            });
-+        }
-
-diff --git a/rust/pipeline_stages/src/translation/ordinary.rs b/rust/pipeline_stages/src/translation/ordinary.rs
---- a/rust/pipeline_stages/src/translation/ordinary.rs
-+++ b/rust/pipeline_stages/src/translation/ordinary.rs
-@@ -317,22 +317,26 @@
--    let mut all_full = true;
--    let mut patterns = Vec::new();
--    let (token_patterns, allowed) = placeholder_cleanup_data(input);
--    for item in &input.placeholders {
--        match item {
--            InputPlaceholder::Formula(formula) => {
--                let pattern = regex.compile(&format!("({})", formula.pattern), true)?;
--                if regex.find_all(pattern, output)?.is_empty() {
--                    all_full = false;
--                }
--                patterns.push(format!("({})", formula.pattern));
--            }
--            InputPlaceholder::Rich(rich) => {
--                let joined = format!("({}.*?{})", rich.left_pattern, rich.right_pattern);
--                let pattern = regex.compile(&joined, true)?;
--                if regex.find_all(pattern, output)?.is_empty() {
--                    all_full = false;
--                }
--                patterns.push(joined);
--            }
--        }
--    }
-+    let mut all_full = true;
-+    let mut patterns = Vec::new();
-+    let mut positions = Vec::with_capacity(input.placeholders.len());
-+    let (token_patterns, allowed) = placeholder_cleanup_data(input);
-+    for item in &input.placeholders {
-+        let pattern_text = match item {
-+            InputPlaceholder::Formula(formula) => format!("({})", formula.pattern),
-+            InputPlaceholder::Rich(rich) => {
-+                format!("({}.*?{})", rich.left_pattern, rich.right_pattern)
-+            }
-+        };
-+        let pattern = regex.compile(&pattern_text, true)?;
-+        let matches = regex.find_all(pattern, output)?;
-+        if matches.len() != 1 {
-+            all_full = false;
-+        }
-+        if let Some(found) = matches.first() {
-+            positions.push(found.start);
-+        }
-+        patterns.push(pattern_text);
-+    }
-+    if positions.len() != input.placeholders.len()
-+        || positions.windows(2).any(|pair| pair[0] >= pair[1])
-+    {
-+        all_full = false;
-+    }
 diff --git a/rust/py_bridge/src/translation/ordinary.rs b/rust/py_bridge/src/translation/ordinary.rs
 index b902725..5d4c350 100644
 --- a/rust/py_bridge/src/translation/ordinary.rs

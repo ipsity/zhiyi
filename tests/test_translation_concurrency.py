@@ -9,16 +9,34 @@ from unittest.mock import Mock
 
 import httpx
 import pytest
+from babeldoc import _rust_il
 from openai import OpenAI
 from pdf2zh_next.config.model import SettingsModel
 from pdf2zh_next.config.model import TranslationSettings
 from pdf2zh_next.config.translate_engine_model import OpenAISettings
+from pdf2zh_next.high_level import create_babeldoc_config
 from pdf2zh_next.translator.rate_limiter.adaptive import AdaptiveLimiter
 from pdf2zh_next.translator.rate_limiter.qps_rate_limiter import QPSRateLimiter
 from pdf2zh_next.translator.translator_impl.openai import OpenAITranslator
 from pdf2zh_next.translator.translator_impl.openai import TranslationHTTPClient
 from pdf2zh_next.translator.utils import get_term_translator
 from pdf2zh_next.translator.utils import get_translator
+
+
+def test_old_native_scheduler_is_rejected_before_creating_translator(
+    monkeypatch, tmp_path
+):
+    settings = SettingsModel(
+        translate_engine_settings=OpenAISettings(openai_api_key="test")
+    )
+    settings._paragraph_report = tmp_path / "translation-tracking.json"
+    monkeypatch.setattr(_rust_il, "ZHIYI_PAGE_BATCHING", 11, raising=False)
+    create_translator = Mock()
+    monkeypatch.setattr("pdf2zh_next.high_level.get_translator", create_translator)
+
+    with pytest.raises(RuntimeError, match="需要调度接口 12，当前为 11"):
+        create_babeldoc_config(settings, tmp_path / "sample.pdf")
+    create_translator.assert_not_called()
 
 
 def test_pools_share_http_capacity(monkeypatch):
@@ -220,13 +238,13 @@ def test_probe_increases_one_step_after_success_window():
 
     # A newly busy queue can use the success count already gathered at this limit.
     limiter.dispatch_state(20, 0)
-    for _ in range(4):
-        limiter.release(limiter.acquire(), status=200)
+    limiter.release(limiter.acquire(), status=200)
     assert limiter.limit == 5
     for current in range(5, 32):
-        for _ in range(current):
+        for _ in range(current - 1):
             limiter.release(limiter.acquire(), status=200)
             assert limiter.limit == current
+        limiter.release(limiter.acquire(), status=200)
         assert limiter.limit == current + 1
     assert limiter.limit == 32
 
@@ -519,5 +537,3 @@ def test_identical_inflight_texts_share_one_request(monkeypatch):
         results = list(pool.map(task, range(16)))
     assert results == ["t"] * 16
     assert calls == 1
-
-

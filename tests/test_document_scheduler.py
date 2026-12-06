@@ -209,7 +209,8 @@ def test_document_queue_repairs_and_resumes_actual_pdf(tmp_path, monkeypatch):
         assert metrics["http_429"] == 1
         assert metrics["http_5xx"] == 1
         assert metrics["retries"] == 5
-        assert metrics["peak_in_flight"] > 4
+        assert metrics["peak_in_flight"] == 4
+        assert metrics["limit"] == 3
         assert metrics["http_admission_wait_seconds"] == 0
         assert metrics["truncated_batches"] == 1
         encoding = tiktoken.get_encoding("o200k_base")
@@ -258,7 +259,8 @@ def test_document_queue_repairs_and_resumes_actual_pdf(tmp_path, monkeypatch):
         ]
         assert min(after_cooldown) - limited[1] < 0.58
         retries = [
-            at for _, _, prompt, at in starts
+            at
+            for _, _, prompt, at in starts
             if prompt == indexed[limited[0]][1] and at > limited[1]
         ]
         assert retries and min(retries) - limited[1] >= 0.58

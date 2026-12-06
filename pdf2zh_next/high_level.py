@@ -24,6 +24,7 @@ from babeldoc.main import create_progress_handler
 from rich.logging import RichHandler
 
 from pdf2zh_next.config.model import SettingsModel
+from pdf2zh_next.const import BABELDOC_SCHEDULER_ABI
 from pdf2zh_next.desktop_assets import use_zh_font_family
 from pdf2zh_next.translation_profile import TranslationProfile
 from pdf2zh_next.translator import get_term_translator
@@ -613,6 +614,14 @@ _DESKTOP_BATCH_LIMITS = (800, 1200, 4096)
 def create_babeldoc_config(settings: SettingsModel, file: Path) -> BabelDOCConfig:
     if not isinstance(settings, SettingsModel):
         raise ValueError(f"{type(settings)} is not SettingsModel")
+    from babeldoc import _rust_il
+
+    marker = getattr(_rust_il, "ZHIYI_PAGE_BATCHING", 0)
+    if (settings._paragraph_report or marker) and marker != BABELDOC_SCHEDULER_ABI:
+        raise RuntimeError(
+            f"知译与 BabelDOC 引擎版本不匹配（需要调度接口 {BABELDOC_SCHEDULER_ABI}，"
+            f"当前为 {marker}）。请使用同一版本的完整程序包。"
+        )
     translator = get_translator(settings)
     if translator is None:
         raise ValueError("No translator found")
@@ -720,14 +729,9 @@ def create_babeldoc_config(settings: SettingsModel, file: Path) -> BabelDOCConfi
         term_pool_max_workers=term_workers,
     )
     if settings._paragraph_report:
-        from babeldoc import _rust_il
-
         babeldoc_config.paragraph_report = settings._paragraph_report
         checkpoint = getattr(translator, "checkpoint", None)
-        marker = getattr(_rust_il, "ZHIYI_PAGE_BATCHING", 0)
         if checkpoint is not None:
-            if marker < 11:
-                raise RuntimeError("此翻译任务需要支持统一调度的知译 BabelDOC 引擎。")
             policy = checkpoint.batch_policy(translator.model_budget.batch_policy())
             babeldoc_config._zhiyi_batch_limits = policy["limits"]
             babeldoc_config._zhiyi_batch_policy = policy

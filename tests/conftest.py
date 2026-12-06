@@ -3,13 +3,16 @@ import os
 import pytest
 from babeldoc import _rust_il
 from babeldoc.const import CACHE_FOLDER
+from pdf2zh_next.const import BABELDOC_SCHEDULER_ABI
 
 
 @pytest.fixture
 def native_pdf_assets():
     missing = []
-    if getattr(_rust_il, "ZHIYI_PAGE_BATCHING", 0) < 11:
-        missing.append("the patched BabelDOC scheduler wheel (marker 11)")
+    if getattr(_rust_il, "ZHIYI_PAGE_BATCHING", 0) != BABELDOC_SCHEDULER_ABI:
+        missing.append(
+            f"the patched BabelDOC scheduler wheel (marker {BABELDOC_SCHEDULER_ABI})"
+        )
     if not (
         CACHE_FOLDER / "models/doclayout_yolo_docstructbench_imgsz1024.onnx"
     ).is_file():

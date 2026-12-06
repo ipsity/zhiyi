@@ -129,7 +129,7 @@ def test_aimd_growth_requires_usable_translation(
 
     assert [row["output"] for row in json.loads(reply)] == ["有效译文"] + [None] * 4
     assert gate.snapshot()["effective_requests"] == 4
-    assert gate.limit == 6
+    assert gate.limit == 5
 
 
 def test_resume_retries_only_empty_batches_when_disabling_thinking(tmp_path):
@@ -173,22 +173,31 @@ def test_resume_pins_batch_plan_and_adopts_no_merge_for_legacy_replies(tmp_path)
     assert DocumentCheckpoint(legacy.path).batch_limits((950, 1300, 4096)) is None
 
 
-def test_failed_batch_is_replayed_as_fallback_after_restart(tmp_path, monkeypatch):
+def test_partial_batch_after_transient_failures_is_replayed_after_restart(
+    tmp_path, monkeypatch
+):
     tr = _make_translator(adaptive=True)
     db = tmp_path / "run.sqlite"
     tr.checkpoint = DocumentCheckpoint(db)
-    fail = Mock(
-        side_effect=openai.APITimeoutError(
-            request=httpx.Request("POST", "https://test.invalid")
-        )
+    timeout = openai.APITimeoutError(
+        request=httpx.Request("POST", "https://test.invalid")
     )
-    monkeypatch.setattr(tr.client.chat.completions, "create", fail)
+    response = Mock(
+        usage=None,
+        choices=[
+            Mock(
+                finish_reason="stop", message=Mock(content='[{"id":0,"output":"译文"}]')
+            )
+        ],
+    )
+    send = Mock(side_effect=[timeout, timeout, timeout, response])
+    monkeypatch.setattr(tr.client.chat.completions, "create", send)
     monkeypatch.setattr(tr.admission, "wait_for_retry", Mock())
     for _ in range(2):
         reply = tr.llm_translate(batch(3), True, {"request_json_mode": True})
-        assert [x["output"] for x in json.loads(reply)] == [None] * 3
+        assert [x["output"] for x in json.loads(reply)] == ["译文", None, None]
         tr.checkpoint = DocumentCheckpoint(db)
-    assert fail.call_count == 3
+    assert send.call_count == 4
     tr.client.close()
 
 

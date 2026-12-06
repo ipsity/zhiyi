@@ -13,6 +13,7 @@ from zipfile import ZipFile
 from babeldoc import _rust_il
 from babeldoc.assets.assets import generate_offline_assets_package
 from babeldoc.assets.assets import get_offline_assets_tag
+from pdf2zh_next.const import BABELDOC_SCHEDULER_ABI
 from pdf2zh_next.desktop_assets import ZH_ASSETS_FILENAME
 from pdf2zh_next.desktop_assets import zh_asset_checksums
 
@@ -97,7 +98,7 @@ def main() -> None:
         or sys.version_info[:3] != (3, 12, 16)
     ):
         parser.error("Use Windows x64 and CPython 3.12.16.")
-    if getattr(_rust_il, "ZHIYI_PAGE_BATCHING", 0) != 11:
+    if getattr(_rust_il, "ZHIYI_PAGE_BATCHING", 0) != BABELDOC_SCHEDULER_ABI:
         parser.error(
             "Install the patched wheel built by script/build_babeldoc_wheel.py before packaging."
         )
