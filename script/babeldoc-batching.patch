@@ -3267,7 +3267,7 @@ index 822cc61..cda103f 100644
 diff --git a/rust/pipeline_stages/src/translation/llm_only.rs b/rust/pipeline_stages/src/translation/llm_only.rs
 --- a/rust/pipeline_stages/src/translation/llm_only.rs
 +++ b/rust/pipeline_stages/src/translation/llm_only.rs
-@@ -579,1 +579,32
+@@ -579,1 +579,32 @@
 -pub fn interpret_response(
 +pub fn quality_rejection(
 +    source_text: &str,
