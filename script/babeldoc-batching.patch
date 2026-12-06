@@ -1085,7 +1085,7 @@ index 822cc61..cda103f 100644
  
  #[derive(Clone)]
  struct Work {
-@@ -46,42 +77,131 @@ struct Work {
+@@ -46,42 +77,150 @@ struct Work {
      local_title_context: Option<(String, String)>,
      inputs: Vec<String>,
      prepare_error: Option<String>,
@@ -1861,7 +1861,7 @@ index 822cc61..cda103f 100644
              let progress = progress_run
                  .start(
                      monitor,
-@@ -596,461 +889,808 @@ pub fn process(
+@@ -596,461 +889,838 @@ pub fn process(
                      Duration::from_millis(30),
                  )
                  .map_err(ProgressError::into_python)?;
@@ -3125,7 +3125,7 @@ index 822cc61..cda103f 100644
                  let outcome = build_passthrough_outcome(
                      src_para.content(),
                      PassthroughReason::Failed {
-@@ -1179,13 +1819,109 @@ pub fn process(
+@@ -1179,13 +1819,129 @@ pub fn process(
          std::fs::write(&tracking_path, result_tracking.to_json()).map_err(py_error)?;
      }
      let tr_doc = document.into_translation(tr_pages);
