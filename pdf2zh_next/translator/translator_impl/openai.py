@@ -65,14 +65,7 @@ class TranslationHTTPClient(httpx.Client):
             sample = self.admission.release(
                 admission,
                 status=status,
-                retry_after=_retry_after(response.headers)
-                if status in {429, 503}
-                else None,
-                rate_limit_scope=_rate_limit_scope(
-                    status, response.headers if response is not None else None
-                ),
                 track_result=deferred,
-                quota_headers=response.headers if response is not None else None,
                 reserved_tokens=reserved,
             )
             if deferred:
@@ -80,34 +73,6 @@ class TranslationHTTPClient(httpx.Client):
 
     def _send_attempt(self, request, **kwargs):
         return super().send(request, **kwargs)
-
-
-def _rate_limit_scope(status, headers):
-    """Only explicit provider scope metadata can establish a shared limit."""
-    if status != 429 or headers is None:
-        return "request"
-    scope = headers.get("x-ratelimit-scope", "").strip().lower()
-    if scope in {"api-key", "model", "account"}:
-        pass
-    elif scope == "request":
-        scope = "request-explicit"
-    else:
-        scope = "request"
-    logger.warning(
-        "HTTP status=%s retry_after_raw=%r retry_after_ms_raw=%r "
-        "retry_after_seconds=%s reason=%s cooldown_scope=%s",
-        status,
-        headers.get("retry-after"),
-        headers.get("retry-after-ms"),
-        _retry_after(headers),
-        "explicit-shared-scope"
-        if scope in {"api-key", "model", "account"}
-        else "explicit-request-scope"
-        if scope == "request-explicit"
-        else "unconfirmed-scope",
-        scope,
-    )
-    return scope
 
 
 def _is_retryable(error: Exception) -> bool:
@@ -242,15 +207,9 @@ class OpenAITranslator(BaseTranslator):
         super().__init__(settings, rate_limiter)
         fixed = settings._fixed_translation_concurrency
         self.admission = admission or AdaptiveLimiter(
-            fixed or MAX_ADAPTIVE_REQUESTS,
-            fixed=fixed is not None,
+            fixed or MAX_ADAPTIVE_REQUESTS
         )
         engine = settings.translate_engine_settings
-        self.admission.configure_target(
-            engine.openai_base_url or "https://api.openai.com/v1",
-            engine.openai_api_key or "",
-            engine.openai_model,
-        )
         self.model_budget = (
             ModelBudget.for_endpoint(
                 settings.translate_engine_settings.openai_base_url
@@ -276,7 +235,7 @@ class OpenAITranslator(BaseTranslator):
                 if self.timeout
                 else httpx.Timeout(120.0, connect=10.0)
             ),
-            # Transient failures are retried below with a shared 429 cooldown.
+            # All retries are owned by the request/task that failed.
             max_retries=0,
             http_client=TranslationHTTPClient(self.admission),
         )
@@ -674,12 +633,7 @@ class OpenAITranslator(BaseTranslator):
             self.admission.release(
                 permit,
                 status=status,
-                retry_after=_retry_after(headers)
-                if status in {429, 503}
-                else None,
-                rate_limit_scope=_rate_limit_scope(status, headers),
                 track_result=True,
-                quota_headers=headers,
                 reserved_tokens=cost,
             )
             if not batch:
