@@ -709,7 +709,6 @@ index d004de2..bf9d6c5 100644
 +                input_index: index,
 +            });
 +        }
-
 @@ -854,4 +1237,3 @@ fn collapse_punctuation(value: &str) -> String {
      }
      out
@@ -783,7 +782,6 @@ index a3f2f22..43ffe04 100644
 +    {
 +        all_full = false;
 +    }
-
 @@ -611,6 +611,7 @@ pub struct ParagraphTracking {
      pub llm_translate_trackers: Vec<LlmTracking>,
      pub multi_paragraph_id: Option<usize>,
