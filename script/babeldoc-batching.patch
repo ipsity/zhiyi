@@ -1479,7 +1479,7 @@ index 822cc61..cda103f 100644
              (
                  first.and_then(|job| job.title.as_ref()),
                  last.and_then(|job| job.local_title.as_ref()),
-@@ -457,137 +610,277 @@ pub fn process(
+@@ -457,137 +610,275 @@ pub fn process(
              title,
              local_title,
              &glossaries,
@@ -1811,9 +1811,7 @@ index 822cc61..cda103f 100644
 +        .getattr("translator")
 +        .ok()
 +        .filter(|engine| engine.hasattr("document_request").unwrap_or(false))
-+        .map(|engine| -> PyResult<_> {
-+            Ok((engine.getattr("admission")?.unbind(), engine.unbind()))
-+        })
++        .map(|engine| engine.getattr("admission").map(|gate| gate.unbind()))
 +        .transpose()?;
      let translator_for_regex = translator_service.clone_ref(py);
 -    let counters = (
@@ -1861,7 +1859,7 @@ index 822cc61..cda103f 100644
              let progress = progress_run
                  .start(
                      monitor,
-@@ -596,461 +889,838 @@ pub fn process(
+@@ -596,461 +887,806 @@ pub fn process(
                      Duration::from_millis(30),
                  )
                  .map_err(ProgressError::into_python)?;
@@ -2400,7 +2398,7 @@ index 822cc61..cda103f 100644
 -                            progress.report(1, None).map_err(|e| e.into_python())?;
 -                            continue;
 +                        let batch = matches!(task.payload, Payload::Batch(_));
-+                        let (permit, cost, output) = if let Some((gate, engine)) = &controller {
++                        let (permit, output) = if let Some(gate) = &controller {
 +                            let result = Python::attach(|py| -> PyResult<_> {
 +                                let output = match &task.payload {
 +                                    Payload::Batch(Work { output_budget: Some(budget), .. }) => {
@@ -2408,47 +2406,16 @@ index 822cc61..cda103f 100644
 +                                    }
 +                                    _ => task.output,
 +                                };
-+                                let cost: usize = engine
-+                                    .bind(py)
-+                                    .call_method1(
-+                                        "document_request_tokens",
-+                                        (&task.prompt, output),
-+                                    )?
-+                                    .extract()?;
 +                                let (permit, delay): (Option<Py<PyAny>>, f64) = gate
 +                                    .bind(py)
 +                                    .call_method1(
 +                                        "try_start",
-+                                        (cost, task.queued_at.elapsed().as_secs_f64()),
++                                        (task.queued_at.elapsed().as_secs_f64(),),
 +                                    )?
 +                                    .extract()?;
-+                                Ok((permit, cost, delay, output))
++                                Ok((permit, delay, output))
 +                            });
-+                            let (permit, cost, delay, output) = match result {
-+                                Ok(value) => value,
-+                                Err(error)
-+                                    if Python::attach(|py| {
-+                                        error.is_instance_of::<pyo3::exceptions::PyValueError>(py)
-+                                    }) =>
-+                                {
-+                                    if let Payload::Batch(work) = &mut task.payload {
-+                                        work.prepare_error = Some(error.to_string());
-+                                        queue.push_back(task);
-+                                        remaining += 1;
-+                                        continue;
-+                                    }
-+                                    // The same split path handles hard TPM limits and model context errors.
-+                                    requests.spawn(async move {
-+                                        Ok((
-+                                            task,
-+                                            None,
-+                                            ("context".into(), String::new(), None, false, 0, false),
-+                                        ))
-+                                    });
-+                                    continue;
-+                                }
-+                                Err(error) => return Err(error),
-+                            };
++                            let (permit, delay, output) = result?;
 +                            let Some(permit) = permit else {
 +                                if delay.is_infinite() {
 +                                    deadline = None;
@@ -2461,9 +2428,9 @@ index 822cc61..cda103f 100644
 +                                queue.push_back(task);
 +                                continue;
 +                            };
-+                            (Some(permit), cost, output)
++                            (Some(permit), output)
 +                        } else {
-+                            (None, 0, task.output)
++                            (None, task.output)
                          };
 -                        if input.text.chars().count() < min_length {
 -                            let slot = match work.batch.kind {
@@ -2483,7 +2450,6 @@ index 822cc61..cda103f 100644
 +                                            output,
 +                                            batch,
 +                                            permit.clone_ref(py),
-+                                            cost,
 +                                        ),
 +                                    )?;
 +                                    Ok(("document_request", args, None, Some(permit)))
@@ -3116,7 +3082,7 @@ index 822cc61..cda103f 100644
      }
  
      let sf_pages = std::mem::take(document.pages_mut());
-@@ -1063,7 +1703,7 @@ pub fn process(
+@@ -1063,7 +1669,7 @@ pub fn process(
              let key = (page_idx, para_idx);
              if let Some(applied) = applied_by_id.remove(&key) {
                  out_paragraphs.push(materialize_applied_paragraph(src_para, applied));
@@ -3125,7 +3091,7 @@ index 822cc61..cda103f 100644
                  let outcome = build_passthrough_outcome(
                      src_para.content(),
                      PassthroughReason::Failed {
-@@ -1179,13 +1819,129 @@ pub fn process(
+@@ -1179,13 +1785,129 @@ pub fn process(
          std::fs::write(&tracking_path, result_tracking.to_json()).map_err(py_error)?;
      }
      let tr_doc = document.into_translation(tr_pages);
@@ -3267,7 +3233,7 @@ index 822cc61..cda103f 100644
 diff --git a/rust/pipeline_stages/src/translation/llm_only.rs b/rust/pipeline_stages/src/translation/llm_only.rs
 --- a/rust/pipeline_stages/src/translation/llm_only.rs
 +++ b/rust/pipeline_stages/src/translation/llm_only.rs
-@@ -579,1 +579,32 @@
+@@ -579 +579,32 @@
 -pub fn interpret_response(
 +pub fn quality_rejection(
 +    source_text: &str,

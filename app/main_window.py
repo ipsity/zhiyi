@@ -388,12 +388,9 @@ class MainWindow(QMainWindow):
         if kind == "request_activity":
             if self._paragraph_progress:
                 idle = event.get("seconds_since_response")
-                cooldown = max(event.get("cooldown_seconds", 0), round(event.get("quota_wait_seconds", 0)))
                 activity = (
                     f" · {idle} 秒未回包" if idle is not None and idle >= 10 else ""
                 )
-                if cooldown and event["waiting"]:
-                    activity = f" · 服务商共享配额冷却 {cooldown} 秒"
                 self.translate_page.set_status(
                     f"{self._paragraph_progress} · 请求中 {event['in_flight']} · 排队 {event['waiting']}{activity}"
                 )
