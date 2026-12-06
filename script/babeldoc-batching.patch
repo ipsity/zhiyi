@@ -615,7 +615,9 @@ index d004de2..bf9d6c5 100644
                  })
                  .collect();
              V::Object(vec![("paragraph".into(), V::Array(paragraphs))])
-@@ -579,1 +962,32 @@
+@@ -577,3 +960,34 @@
+ /// Mirrors the dict-comprehension followed by the per-result try/except/finally
+ /// structure. The caller applies the returned texts and queues fallback jobs.
 -pub fn interpret_response(
 +pub fn quality_rejection(
 +    source_text: &str,
@@ -649,7 +651,13 @@ index d004de2..bf9d6c5 100644
 +}
 +
 +pub fn interpret_response(
-@@ -743,44 +1157,15 @@
+@@ -737,52 +1151,23 @@
+         let index = if id < 0 { inputs.len() as i64 + id } else { id } as usize;
+         if output_text(&output).is_none() {
+             fallback_count += 1;
+             fallback_indices.push(index);
+             continue;
+         }
 -        let translated = output_text(&output).unwrap();
 -        let translated = collapse_punctuation(&translated);
 -        let source = collapse_punctuation(&inputs[index]);
@@ -709,6 +717,8 @@ index d004de2..bf9d6c5 100644
 +                input_index: index,
 +            });
 +        }
+     }
+     InterpretResult {
 @@ -854,4 +1237,3 @@ fn collapse_punctuation(value: &str) -> String {
      }
      out
@@ -733,7 +743,10 @@ index a3f2f22..43ffe04 100644
  };
  
  use super::python_semantics::{PythonJsonValue, json_dumps};
-@@ -317,22 +317,26 @@
+@@ -314,26 +314,30 @@
+     if input.placeholders.is_empty() {
+         return Ok((vec![ParsedPart::Text(output.to_owned())], true));
+     }
 -    let mut all_full = true;
 -    let mut patterns = Vec::new();
 -    let (token_patterns, allowed) = placeholder_cleanup_data(input);
@@ -782,6 +795,7 @@ index a3f2f22..43ffe04 100644
 +    {
 +        all_full = false;
 +    }
+     let combined = regex.compile(&patterns.join("|"), true)?;
 @@ -611,6 +611,7 @@ pub struct ParagraphTracking {
      pub llm_translate_trackers: Vec<LlmTracking>,
      pub multi_paragraph_id: Option<usize>,
