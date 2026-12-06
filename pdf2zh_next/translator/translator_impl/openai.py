@@ -1,5 +1,6 @@
 import json
 import logging
+import random
 import time
 from contextvars import ContextVar
 from email.utils import parsedate_to_datetime
@@ -27,7 +28,6 @@ _MAX_ATTEMPTS = 3
 _batch_input_tokens = ContextVar("translation_batch_input_tokens", default=None)
 _quota_tokens = ContextVar("translation_quota_tokens", default=1)
 _scheduled_request = ContextVar("scheduled_translation_request", default=False)
-_request_attempts = ContextVar("translation_request_attempts", default=None)
 # False selects transport-level success counting for non-translation calls.
 # Translation calls report success after decoding usable output.
 _delivery = ContextVar("translation_delivery", default=False)
@@ -65,7 +65,9 @@ class TranslationHTTPClient(httpx.Client):
             sample = self.admission.release(
                 admission,
                 status=status,
-                retry_after=_retry_after(response.headers) if status == 429 else None,
+                retry_after=_retry_after(response.headers)
+                if status in {429, 503}
+                else None,
                 rate_limit_scope=_rate_limit_scope(
                     status, response.headers if response is not None else None
                 ),
@@ -85,7 +87,12 @@ def _rate_limit_scope(status, headers):
     if status != 429 or headers is None:
         return "request"
     scope = headers.get("x-ratelimit-scope", "").strip().lower()
-    scope = scope if scope in {"api-key", "model", "account"} else "request"
+    if scope in {"api-key", "model", "account"}:
+        pass
+    elif scope == "request":
+        scope = "request-explicit"
+    else:
+        scope = "request"
     logger.warning(
         "HTTP status=%s retry_after_raw=%r retry_after_ms_raw=%r "
         "retry_after_seconds=%s reason=%s cooldown_scope=%s",
@@ -93,7 +100,11 @@ def _rate_limit_scope(status, headers):
         headers.get("retry-after"),
         headers.get("retry-after-ms"),
         _retry_after(headers),
-        "explicit-shared-scope" if scope != "request" else "unconfirmed-scope",
+        "explicit-shared-scope"
+        if scope in {"api-key", "model", "account"}
+        else "explicit-request-scope"
+        if scope == "request-explicit"
+        else "unconfirmed-scope",
         scope,
     )
     return scope
@@ -369,6 +380,7 @@ class OpenAITranslator(BaseTranslator):
         delivery_token = _delivery.set(None) if standalone else None
         batch_token = _batch_input_tokens.set(batch_tokens)
         quota_token = _quota_tokens.set(_request_tokens(messages, output_tokens))
+        option_attempts = 0
         try:
             while True:
                 output_option = self._output_option
@@ -377,9 +389,6 @@ class OpenAITranslator(BaseTranslator):
                     if output_tokens and output_option
                     else {}
                 )
-                attempt = _request_attempts.get()
-                if attempt is not None:
-                    _request_attempts.set(attempt + 1)
                 try:
                     response = self.client.chat.completions.create(
                         model=self.model,
@@ -406,7 +415,8 @@ class OpenAITranslator(BaseTranslator):
                         self.enable_json_mode = False
                     else:
                         raise
-                    if attempt is not None and attempt + 1 >= _MAX_ATTEMPTS:
+                    option_attempts += 1
+                    if option_attempts >= _MAX_ATTEMPTS:
                         raise
             self._record_usage(response)
             choice = response.choices[0]
@@ -451,25 +461,22 @@ class OpenAITranslator(BaseTranslator):
                 _delivery.reset(delivery_token)
 
     def _call_with_retry(self, call):
-        attempt_token = _request_attempts.set(0)
-        try:
-            for attempt in range(1, _MAX_ATTEMPTS + 1):
+        attempt = 0
+        while True:
+            self.admission.raise_if_stopped()
+            try:
+                return call()
+            except Exception as error:
                 self.admission.raise_if_stopped()
-                try:
-                    return call()
-                except Exception as error:
-                    self.admission.raise_if_stopped()
-                    if max(
-                        attempt, _request_attempts.get()
-                    ) >= _MAX_ATTEMPTS or not _is_retryable(error):
-                        raise
-                    self.admission.count_retry()
-                    headers = getattr(getattr(error, "response", None), "headers", None)
-                    retry_after = _retry_after(headers) if headers is not None else None
-                    delay = max(2 ** (attempt - 1), retry_after or 0)
-                    self.admission.wait_for_retry(delay)
-        finally:
-            _request_attempts.reset(attempt_token)
+                if not _is_retryable(error):
+                    raise
+                self.admission.count_retry()
+                headers = getattr(getattr(error, "response", None), "headers", None)
+                retry_after = _retry_after(headers) if headers is not None else None
+                base = min(60, 1 << min(attempt, 6))
+                delay = max(base * random.uniform(0.8, 1.2), retry_after or 0)
+                self.admission.wait_for_retry(delay)
+                attempt += 1
 
     def do_translate(self, text, rate_limit_params: dict = None) -> str:
         options = self.options.copy()
@@ -543,12 +550,22 @@ class OpenAITranslator(BaseTranslator):
             for part in split_single_prompt(prompt, budget, max_input=limit)
         ]
 
-    def document_repair_parts(self, prompt):
+    def document_repair_parts(self, prompt, attempt=1):
         instruction = (
-            "Return only the translated text. Copy every formula and formatting "
-            "placeholder exactly once, including its delimiters and ID.\n\n"
+            "Return only the translated text. Preserve every formula and formatting "
+            "placeholder exactly once, including its delimiters and ID.\n"
         )
-        return self.document_single_parts(instruction + prompt)
+        if attempt >= 2:
+            instruction += (
+                "The previous repair did not pass validation. Translate every "
+                "natural-language sentence; do not copy source prose unchanged.\n"
+            )
+        if attempt >= 3:
+            instruction += (
+                "Before answering, verify that each placeholder appears exactly once "
+                "and that the output is a complete translation.\n"
+            )
+        return self.document_single_parts(instruction + "\n" + prompt)
 
     def document_cached(self, prompt, keys, batch):
         rows = (
@@ -657,7 +674,9 @@ class OpenAITranslator(BaseTranslator):
             self.admission.release(
                 permit,
                 status=status,
-                retry_after=_retry_after(headers) if status == 429 else None,
+                retry_after=_retry_after(headers)
+                if status in {429, 503}
+                else None,
                 rate_limit_scope=_rate_limit_scope(status, headers),
                 track_result=True,
                 quota_headers=headers,

@@ -74,6 +74,11 @@ class AdaptiveLimiter:
         self._last_response = None
         self._successes = 0
         self._consecutive_429 = 0
+        self._unscoped_429 = deque()
+        self._transient_failures = deque()
+        self._inferred_shared_rate_limits = 0
+        self._latency_ewma = None
+        self._latency_baseline = None
         self._first_request = None
         self._last_completion = None
         self._latencies = deque(maxlen=128)
@@ -201,6 +206,7 @@ class AdaptiveLimiter:
         with self._condition:
             self.raise_if_stopped()
             now = time.monotonic()
+            self._validate_quota_cost(tokens, now)
             delay = self._ready_at(now, tokens) - now
             if delay > 0:
                 return None, delay
@@ -208,12 +214,34 @@ class AdaptiveLimiter:
             self._dispatch_wait += wait
             return self._begin(now, now, tokens), 0.0
 
+    def _validate_quota_cost(self, tokens: int, now: float) -> None:
+        for resource, window in self._quota_windows.items():
+            if (
+                resource != "requests"
+                and window.resets_at > now
+                and tokens > window.capacity
+            ):
+                raise ValueError(
+                    f"Request requires {tokens} tokens, exceeding the provider's "
+                    f"{resource} window capacity of {window.capacity}; split the task."
+                )
+
     def _ready_at(self, now: float, tokens: int):
         if self._active >= self.limit:
             return float("inf")
-        return max(now, self._shared_ready_at())
+        ready_at = max(now, self._shared_ready_at())
+        for resource, window in tuple(self._quota_windows.items()):
+            if window.resets_at <= now:
+                del self._quota_windows[resource]
+                continue
+            cost = 1 if resource == "requests" else tokens
+            reserved = self._active if resource == "requests" else self._active_tokens
+            if window.remaining - reserved < cost:
+                ready_at = max(ready_at, window.resets_at)
+        return ready_at
 
-    def _observe_quota(self, headers, now: float) -> None:
+    def _observe_quota(self, headers, now: float) -> set[str]:
+        observed = set()
         for resource in ("requests", "tokens", "project-tokens"):
             try:
                 remaining = int(headers[f"x-ratelimit-remaining-{resource}"])
@@ -233,9 +261,23 @@ class AdaptiveLimiter:
                     continue
             except (KeyError, ValueError):
                 continue
+            resets_at = now + delay
+            previous = self._quota_windows.get(resource)
+            if (
+                previous is not None
+                and previous.resets_at > now
+                and abs(previous.resets_at - resets_at)
+                <= max(1.0, min(previous.interval, delay) * 0.1)
+            ):
+                # Responses can arrive out of order. Never let an older,
+                # higher remaining count refill the same provider window.
+                remaining = min(remaining, previous.remaining)
+                resets_at = max(resets_at, previous.resets_at)
             self._quota_windows[resource] = _QuotaWindow(
-                remaining, now + delay, capacity, delay
+                remaining, resets_at, capacity, delay
             )
+            observed.add(resource)
+        return observed
 
     def record_batch_request(self, tokens: int) -> None:
         with self._condition:
@@ -245,6 +287,17 @@ class AdaptiveLimiter:
     def snapshot(self):
         with self._condition:
             now = time.monotonic()
+            for resource, window in tuple(self._quota_windows.items()):
+                if window.resets_at <= now:
+                    del self._quota_windows[resource]
+            quota_wait = max(
+                (
+                    window.resets_at - now
+                    for window in self._quota_windows.values()
+                    if window.remaining <= 0 and window.resets_at > now
+                ),
+                default=0.0,
+            )
             elapsed = (
                 (self._last_completion - self._first_request)
                 if self._last_completion is not None
@@ -275,7 +328,7 @@ class AdaptiveLimiter:
                 "http_network_seconds": round(self._network_time, 3),
                 "retry_wait_seconds": round(self._retry_wait, 3),
                 "fallback_seconds": round(self._fallback_time, 3),
-                "quota_wait_seconds": 0.0,
+                "quota_wait_seconds": round(quota_wait, 3),
                 "quota_remaining": {
                     resource: window.remaining
                     for resource, window in self._quota_windows.items()
@@ -292,6 +345,7 @@ class AdaptiveLimiter:
                 "http_429": self._rate_limits,
                 "http_429_request_scope": self._request_rate_limits,
                 "http_429_shared_scope": self._shared_rate_limits,
+                "http_429_inferred_shared": self._inferred_shared_rate_limits,
                 "consecutive_429": self._consecutive_429,
                 "batch_json_parse_errors": self._batch_json_parse_errors,
                 "batch_partial_json_recoveries": self._batch_partial_json_recoveries,
@@ -343,6 +397,7 @@ class AdaptiveLimiter:
                 while True:
                     self.raise_if_stopped()
                     now = time.monotonic()
+                    self._validate_quota_cost(tokens, now)
                     delay = self._ready_at(now, tokens) - now
                     if delay <= 0:
                         return self._begin(now, queued_at, tokens)
@@ -380,12 +435,21 @@ class AdaptiveLimiter:
             if not self._active:
                 self._busy_since = None
             now = time.monotonic()
-            if quota_headers:
-                self._observe_quota(quota_headers, now)
+            observed = self._observe_quota(quota_headers, now) if quota_headers else set()
+            for resource, window in self._quota_windows.items():
+                if resource not in observed:
+                    consumed = 1 if resource == "requests" else reserved_tokens
+                    window.remaining = max(0, window.remaining - consumed)
             self._last_completion = now
             self._peak_waiting = max(self._peak_waiting, self._waiting)
-            self._latencies.append(now - admission.started)
-            self._network_time += now - admission.started
+            latency = max(0.0, now - admission.started)
+            self._latencies.append(latency)
+            self._network_time += latency
+            self._latency_ewma = (
+                latency
+                if self._latency_ewma is None
+                else 0.2 * latency + 0.8 * self._latency_ewma
+            )
             if status is None or not 200 <= status < 300:
                 self._failures_total += 1
             if status is None:
@@ -397,20 +461,46 @@ class AdaptiveLimiter:
             successful = status is not None and 200 <= status < 300
             if status == 429:
                 self._rate_limits += 1
-                shared_scope = rate_limit_scope in {"api-key", "model", "account"}
+                scope = rate_limit_scope
+                shared_scope = scope in {"api-key", "model", "account"}
+                if not shared_scope:
+                    self._request_rate_limits += 1
+                if scope == "request":
+                    self._unscoped_429.append(now)
+                    while self._unscoped_429 and now - self._unscoped_429[0] > 10:
+                        self._unscoped_429.popleft()
+                    if len(self._unscoped_429) >= 3:
+                        # Providers often omit scope headers. A short burst of
+                        # unscoped 429s is stronger evidence of a shared limit
+                        # than any single response.
+                        scope = "model"
+                        shared_scope = True
+                        self._inferred_shared_rate_limits += 1
                 if shared_scope:
                     self._shared_rate_limits += 1
-                else:
-                    self._request_rate_limits += 1
-                if not self._stopped.is_set() and shared_scope:
-                    if retry_after is not None:
+                    cooldown = (
+                        retry_after
+                        if retry_after is not None
+                        else min(60.0, float(1 << min(self._consecutive_429, 6)))
+                    )
+                    if not self._stopped.is_set():
                         with _scope_lock:
-                            state = self._scopes[rate_limit_scope]
-                            state.until = max(state.until, now + retry_after)
-                    # Only a provider-confirmed shared quota can change the
-                    # document-wide concurrency limit. Unscoped 429s are
-                    # retried by their owning task in the request scheduler.
-                    self._on_rate_limit(admission, now, retry_after)
+                            state = self._scopes[scope]
+                            state.until = max(state.until, now + cooldown)
+                        self._on_congestion(admission, "HTTP 429", rate_limited=True)
+            elif status is None or status >= 500:
+                self._transient_failures.append(now)
+                while self._transient_failures and now - self._transient_failures[0] > 10:
+                    self._transient_failures.popleft()
+                if len(self._transient_failures) >= 3 and not self._stopped.is_set():
+                    cooldown = max(
+                        retry_after or 0.0,
+                        min(30.0, float(1 << min(len(self._transient_failures) - 3, 4))),
+                    )
+                    with _scope_lock:
+                        state = self._scopes["model"]
+                        state.until = max(state.until, now + cooldown)
+                    self._on_congestion(admission, "HTTP 5xx/transport")
             elif successful and not track_result:
                 self._on_success(admission)
             self._condition.notify_all()
@@ -420,35 +510,54 @@ class AdaptiveLimiter:
         if admission.generation != self._generation or self._stopped.is_set():
             return
         self._consecutive_429 = 0
+        self._unscoped_429.clear()
+        self._transient_failures.clear()
+        latency_healthy = True
+        if self._latency_ewma is not None:
+            if self._latency_baseline is None:
+                self._latency_baseline = max(self._latency_ewma, 0.001)
+            elif self._latency_ewma <= self._latency_baseline * 1.25:
+                self._latency_baseline = (
+                    0.9 * self._latency_baseline + 0.1 * self._latency_ewma
+                )
+            else:
+                latency_healthy = False
         if not self._fixed and self.limit < self._maximum:
+            if not latency_healthy:
+                self._successes = 0
+                return
             self._successes = min(self.limit, self._successes + 1)
             if (
                 self._waiting or self._dispatch_waiting
-            ) and self._successes == self.limit:
+            ) and self._successes >= self.limit:
                 self._stable_limit = self.limit
                 self._successes = 0
                 self._set_limit(
-                    min(self._maximum, (3 * self.limit + 1) // 2),
-                    "completed concurrency-sized success count",
+                    min(self._maximum, self.limit + 1),
+                    "healthy concurrency-sized success window",
                 )
 
-    def _on_rate_limit(
-        self, admission: Admission, now: float, retry_after: float | None
+    def _on_congestion(
+        self,
+        admission: Admission,
+        reason: str,
+        *,
+        rate_limited: bool = False,
     ) -> None:
-        # Called only for provider-confirmed shared limits. Requests already
-        # in flight can finish, but their results must not
-        # erase the 429 streak or refill the success count for a new wave.
+        # Ignore late responses from requests admitted before a congestion
+        # event; they must not erase the reduction or refill its success window.
         if admission.generation != self._generation:
             return
         self._generation += 1
         self._successes = 0
-        self._consecutive_429 += 1
+        if rate_limited:
+            self._consecutive_429 += 1
         if not self._fixed:
             target = max(1, min(self.limit - 1, (7 * self.limit + 9) // 10))
             if self._stable_limit is not None and self._stable_limit < self.limit:
                 target = self._stable_limit
             self._stable_limit = None
-            self._set_limit(target, "HTTP 429")
+            self._set_limit(target, reason)
 
     def record_result(
         self,

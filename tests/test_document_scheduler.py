@@ -59,6 +59,7 @@ def test_document_queue_repairs_and_resumes_actual_pdf(tmp_path, monkeypatch):
     batches_started = 0
     singles_started = 0
     truncated = False
+    unchanged_attempts = Counter()
 
     def translated(text):
         labels = re.findall(r"P\d{2}A\d|\{v\d+\}|<style[^>]*>|</style>", text)
@@ -111,7 +112,16 @@ def test_document_queue_repairs_and_resumes_actual_pdf(tmp_path, monkeypatch):
                         ]
                     )
                 elif kind == "single":
-                    text = "" if sequence == 1 else translated(source_text)
+                    target = removed[0] if removed else None
+                    if target and target in prompt:
+                        unchanged_attempts[target] += 1
+                        text = (
+                            source_text
+                            if unchanged_attempts[target] <= 3
+                            else translated(source_text)
+                        )
+                    else:
+                        text = translated(source_text)
                 else:
                     text = '{"status":"ok"}'
                 with lock:
@@ -196,8 +206,9 @@ def test_document_queue_repairs_and_resumes_actual_pdf(tmp_path, monkeypatch):
             f"http://127.0.0.1:{server.server_port}/v1", "test", "test-model"
         )
         metrics = asyncio.run(run(api, "first"))
-        assert metrics["http_429"] == metrics["http_5xx"] == 1
-        assert metrics["retries"] == 3
+        assert metrics["http_429"] == 1
+        assert metrics["http_5xx"] == 1
+        assert metrics["retries"] == 5
         assert metrics["peak_in_flight"] > 4
         assert metrics["http_admission_wait_seconds"] == 0
         assert metrics["truncated_batches"] == 1
@@ -233,7 +244,8 @@ def test_document_queue_repairs_and_resumes_actual_pdf(tmp_path, monkeypatch):
             for attempt in item["llm_translate_trackers"]
         )
         repaired = [prompt for _, kind, prompt, _ in starts if kind == "single"]
-        assert len(removed) == 1 and len(repaired) == 2
+        assert len(removed) == 1 and len(repaired) == 4
+        assert unchanged_attempts[removed[0]] == 4
         assert all(removed[0].split()[2] in prompt for prompt in repaired)
         assert set(names.values()) == {1}
         indexed = {request: (kind, prompt, at) for request, kind, prompt, at in starts}

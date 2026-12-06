@@ -1175,7 +1175,7 @@ index 822cc61..cda103f 100644
 +    parts: BTreeMap<Vec<usize>, String>,
 +    pending: usize,
 +    failure: Option<SingleFailure>,
-+    repaired: bool,
++    repair_attempts: u8,
  }
  
 -enum ScheduledWork {
@@ -1206,11 +1206,29 @@ index 822cc61..cda103f 100644
 +            Self::Invalid => "服务未返回可用的单段译文",
 +            Self::Context => "译文超出模型上下文或输出预算",
 +            Self::Engine => "翻译引擎未能完成段落请求",
-+            Self::OptionRejected => "模型请求参数不兼容，已达到重试上限",
-+            Self::Throttled => "服务持续限流，已达到重试上限",
-+            Self::Transient => "网络或服务异常，已达到重试上限",
++            Self::OptionRejected => "模型请求参数不兼容，无法自动恢复",
++            Self::Throttled => "服务持续限流，等待服务恢复",
++            Self::Transient => "网络或服务暂时异常",
 +        }
 +    }
++}
++
++fn should_retry(failure: SingleFailure, attempts: u32) -> bool {
++    match failure {
++        SingleFailure::Transient | SingleFailure::Throttled => true,
++        SingleFailure::OptionRejected => attempts < 3,
++        _ => false,
++    }
++}
++
++fn retry_delay(attempts: u32, request_id: usize, retry_after: Option<f64>) -> f64 {
++    let exponent = attempts.saturating_sub(1).min(6);
++    let base = (1u64 << exponent).min(60) as f64;
++    let jitter = 0.8 + (request_id % 401) as f64 / 1000.0;
++    (base * jitter)
++        .min(60.0)
++        .max(retry_after.unwrap_or_default())
++        .min(86400.0)
 +}
 +
 +impl Single {
@@ -1228,7 +1246,8 @@ index 822cc61..cda103f 100644
 +    }
 +
 +    fn can_repair(&self) -> bool {
-+        !self.repaired && matches!(self.failure, None | Some(SingleFailure::Invalid))
++        self.repair_attempts < 3
++            && matches!(self.failure, None | Some(SingleFailure::Invalid))
 +    }
 +}
 +
@@ -1922,6 +1941,7 @@ index 822cc61..cda103f 100644
 +                                ..Default::default()
 +                            });
 +                    }
++                    let quality_error = stage::quality_rejection(&input.text, text, false);
 +                    let value = Python::attach(|py| {
 +                        apply_llm_output(
 +                            &document_ref.pages()[id.page].paragraphs()[id.index],
@@ -1934,10 +1954,12 @@ index 822cc61..cda103f 100644
 +                            slot,
 +                        )
 +                    })?;
-+                    let usable = slot
-+                        .llm_translate_trackers
-+                        .last()
-+                        .is_some_and(|last| last.placeholder_full_match)
++                    let usable = quality_error.is_none()
++                        && matches!(&value, AppliedLlmParagraph::Translated { .. })
++                        && slot
++                            .llm_translate_trackers
++                            .last()
++                            .is_some_and(|last| last.placeholder_full_match)
 +                        && slot
 +                            .output
 +                            .as_ref()
@@ -1947,6 +1969,15 @@ index 822cc61..cda103f 100644
 +                        progress
 +                            .report(1, None)
 +                            .map_err(ProgressError::into_python)?;
++                    } else {
++                        let reason = quality_error.unwrap_or_else(|| {
++                            "译文占位符不匹配或未产生有效译文".to_owned()
++                        });
++                        if let Some(last) = slot.llm_translate_trackers.last_mut() {
++                            last.has_error = true;
++                            last.fallback_to_translate = true;
++                            last.error_message = reason;
++                        }
 +                    }
 +                    Ok(usable)
 +                };
@@ -2044,9 +2075,12 @@ index 822cc61..cda103f 100644
 +                    } else {
 +                        vec![(prompt.clone(), None)]
 +                    };
++                    if parts.is_empty() {
++                        return Ok(Some("Single-paragraph prompt produced no fragments".into()));
++                    }
 +                    let pending = parts.len();
-+                    for (index, (part, output)) in parts.into_iter().enumerate().rev() {
-+                        queue.push_front(Queued::new(
++                    for (index, (part, output)) in parts.into_iter().enumerate() {
++                        queue.push_back(Queued::new(
 +                            Payload::Single {
 +                                id,
 +                                path: vec![index],
@@ -2096,7 +2130,7 @@ index 822cc61..cda103f 100644
 +                            parts: BTreeMap::new(),
 +                            pending,
 +                            failure: None,
-+                            repaired: false,
++                            repair_attempts: 0,
 +                        },
 +                    );
 +                    Ok(None)
@@ -2240,7 +2274,7 @@ index 822cc61..cda103f 100644
 +                                let mut fresh = Queued::batch(make_subset(work, &ids));
 +                                fresh.prepared = true;
 +                                fresh.regrouped = task.regrouped;
-+                                queue.push_front(fresh);
++                                queue.push_back(fresh);
 +                                remaining += 1;
 +                                continue;
                              }
@@ -2331,11 +2365,11 @@ index 822cc61..cda103f 100644
 +                                    }
 +                                    resizes += groups.len() - 1;
 +                                    remaining += groups.len();
-+                                    for ids in groups.into_iter().rev() {
++                                    for ids in groups {
 +                                        let mut batch = Queued::batch(make_subset(work, &ids));
 +                                        batch.prepared = true;
 +                                        batch.regrouped = task.regrouped;
-+                                        queue.push_front(batch);
++                                        queue.push_back(batch);
 +                                    }
 +                                } else {
 +                                    let job = &work.jobs[0];
@@ -2399,7 +2433,7 @@ index 822cc61..cda103f 100644
 +                                {
 +                                    if let Payload::Batch(work) = &mut task.payload {
 +                                        work.prepare_error = Some(error.to_string());
-+                                        queue.push_front(task);
++                                        queue.push_back(task);
 +                                        remaining += 1;
 +                                        continue;
 +                                    }
@@ -2435,7 +2469,7 @@ index 822cc61..cda103f 100644
 -                            let slot = match work.batch.kind {
 -                                stage::GroupKind::Page => {
 -                                    &mut result_tracking.page[id.page].paragraph[id.index]
-+                        task.attempts += 1;
++                        task.attempts = task.attempts.saturating_add(1);
 +                        next_request += 1;
 +                        task.request_id = Some(next_request);
 +                        let (method, args, kwargs, feedback) =
@@ -2529,10 +2563,14 @@ index 822cc61..cda103f 100644
 +                        (status, text, retry_after, truncated, completion, estimated),
 +                    ) = joined.map_err(py_error)??;
 +                    let exhausted = SingleFailure::retry_kind(&status);
-+                    if exhausted.is_some() && task.attempts < 3 {
-+                        let base = f64::from(1 << (task.attempts - 1));
-+                        let delay =
-+                            base.max(retry_after.unwrap_or_default()).min(86400.0);
++                    if let Some(_failure) =
++                        exhausted.filter(|failure| should_retry(*failure, task.attempts))
++                    {
++                        let delay = retry_delay(
++                            task.attempts,
++                            task.request_id.unwrap_or_default(),
++                            retry_after,
++                        );
 +                        // Retry deadlines belong to queued tasks, not workers.
 +                        if let Some(gate) = gate {
 +                            Python::attach(|py| {
@@ -2679,11 +2717,11 @@ index 822cc61..cda103f 100644
 +                                }
 +                            } else if (truncated || status == "context" || (status == "ok" && served == 0 && !task.regrouped)) && missing.len() > 1 {
 +                                let middle = missing.len().div_ceil(2);
-+                                for ids in missing.chunks(middle).rev() {
++                                for ids in missing.chunks(middle) {
 +                                    let mut batch = Queued::batch(make_subset(&work, ids));
 +                                    batch.prepared = true;
 +                                    batch.regrouped = true;
-+                                    queue.push_front(batch);
++                                    queue.push_back(batch);
 +                                }
 +                            } else {
 +                                for id in missing.into_iter().rev() {
@@ -2760,11 +2798,11 @@ index 822cc61..cda103f 100644
 +                                        state.pending += parts.len() - 1;
 +                                        let per_part = task.tokens.div_ceil(parts.len());
 +                                        for (index, (part, output)) in
-+                                            parts.into_iter().enumerate().rev()
++                                            parts.into_iter().enumerate()
 +                                        {
 +                                            let mut part_path = path.clone();
 +                                            part_path.push(index);
-+                                            queue.push_front(Queued::new(
++                                            queue.push_back(Queued::new(
 +                                                Payload::Single {
 +                                                    id,
 +                                                    path: part_path,
@@ -2906,18 +2944,22 @@ index 822cc61..cda103f 100644
 -                                    Err(crate::callbacks::CallbackError::Bridge(error)) => {
 -                                        Err(py_error(error))
 +                                } else if state.can_repair() && let Some(engine) = engine {
++                                    let repair_attempt = state.repair_attempts + 1;
 +                                    let parts = Python::attach(|py| {
-+                                        engine.bind(py).call_method1("document_repair_parts", (&state.prompt,))?
-+                                            .extract::<Vec<(String, Option<usize>)>>()
++                                        engine.bind(py).call_method1(
++                                            "document_repair_parts",
++                                            (&state.prompt, repair_attempt),
++                                        )?
++                                        .extract::<Vec<(String, Option<usize>)>>()
 +                                    });
 +                                    match parts {
-+                                        Ok(parts) => {
-+                                            state.repaired = true;
++                                        Ok(parts) if !parts.is_empty() => {
++                                            state.repair_attempts = repair_attempt;
 +                                            state.failure = None;
 +                                            state.pending = parts.len();
 +                                            let per_part = count(&state.input.text).div_ceil(parts.len());
-+                                            for (index, (part, output)) in parts.into_iter().enumerate().rev() {
-+                                                queue.push_front(Queued::new(
++                                            for (index, (part, output)) in parts.into_iter().enumerate() {
++                                                queue.push_back(Queued::new(
 +                                                    Payload::Single { id, path: vec![index], can_split: true },
 +                                                    part, per_part, output,
 +                                                ));
@@ -2926,6 +2968,13 @@ index 822cc61..cda103f 100644
 +                                            if let Some(gate) = gate {
 +                                                Python::attach(|py| gate.bind(py).call_method0("count_retry").map(|_| ()))?;
 +                                            }
++                                        }
++                                        Ok(_) => {
++                                            failed.insert(
++                                                (id.page, id.index),
++                                                "Paragraph repair produced no fragments".into(),
++                                            );
++                                            progress.report(1, None).map_err(ProgressError::into_python)?;
 +                                        }
 +                                        Err(error) if Python::attach(|py| error.is_instance_of::<pyo3::exceptions::PyValueError>(py)) => {
 +                                            failed.insert((id.page, id.index), error.to_string());
@@ -3106,7 +3155,7 @@ index 822cc61..cda103f 100644
 +            parts: BTreeMap::new(),
 +            pending,
 +            failure: None,
-+            repaired: false,
++            repair_attempts: 0,
 +        }
 +    }
 +
@@ -3121,7 +3170,7 @@ index 822cc61..cda103f 100644
 +    }
 +
 +    #[test]
-+    fn invalid_fragment_allows_one_whole_paragraph_repair_in_either_order() {
++    fn invalid_fragment_allows_three_whole_paragraph_repairs_in_either_order() {
 +        for invalid_first in [true, false] {
 +            let mut state = single(2);
 +            let parts = [Ok("valid part".into()), Err(SingleFailure::Invalid)];
@@ -3131,8 +3180,10 @@ index 822cc61..cda103f 100644
 +            }
 +            assert_eq!(state.pending, 0);
 +            assert_eq!(state.failure, Some(SingleFailure::Invalid));
-+            assert!(state.can_repair());
-+            state.repaired = true;
++            for attempt in 1..=3 {
++                assert!(state.can_repair());
++                state.repair_attempts = attempt;
++            }
 +            assert!(!state.can_repair());
 +        }
 +    }
@@ -3151,6 +3202,24 @@ index 822cc61..cda103f 100644
 +            assert_eq!(state.failure, Some(failure));
 +            assert!(!state.can_repair());
 +        }
++    }
++
++    #[test]
++    fn transient_and_throttled_failures_retry_past_three_attempts() {
++        for failure in [SingleFailure::Transient, SingleFailure::Throttled] {
++            assert!(should_retry(failure, 3));
++            assert!(should_retry(failure, u32::MAX));
++        }
++        assert!(should_retry(SingleFailure::OptionRejected, 2));
++        assert!(!should_retry(SingleFailure::OptionRejected, 3));
++        assert!(!should_retry(SingleFailure::Invalid, 1));
++    }
++
++    #[test]
++    fn retry_delay_is_capped_and_respects_retry_after() {
++        assert_eq!(retry_delay(4, 200, None), 8.0);
++        assert_eq!(retry_delay(100, 200, None), 60.0);
++        assert_eq!(retry_delay(1, 0, Some(120.0)), 120.0);
 +    }
 +
 +    #[test]
@@ -3194,6 +3263,157 @@ index 822cc61..cda103f 100644
 +        });
 +    }
 +}
+
+diff --git a/rust/pipeline_stages/src/translation/llm_only.rs b/rust/pipeline_stages/src/translation/llm_only.rs
+--- a/rust/pipeline_stages/src/translation/llm_only.rs
++++ b/rust/pipeline_stages/src/translation/llm_only.rs
+@@ -579,1 +579,32
+-pub fn interpret_response(
++pub fn quality_rejection(
++    source_text: &str,
++    translated_text: &str,
++    disable_same_text_fallback: bool,
++) -> Option<String> {
++    let translated = collapse_punctuation(translated_text);
++    let source = collapse_punctuation(source_text);
++    let in_tokens = count_tokens(&source);
++    let out_tokens = count_tokens(&translated);
++    let same_as_input = !disable_same_text_fallback && source == translated && in_tokens > 10;
++    let too_long_or_short = in_tokens == 0
++        || !(0.3 < out_tokens as f64 / in_tokens as f64
++            && (out_tokens as f64 / in_tokens as f64) < 3.0);
++    if same_as_input {
++        return Some("Translation result is the same as input, fallback.".into());
++    }
++    if too_long_or_short {
++        return Some(format!(
++            "Translation result is too long or too short. Input: {in_tokens}, Output: {out_tokens}"
++        ));
++    }
++    if !disable_same_text_fallback && in_tokens > 20 {
++        if let Some(distance) = levenshtein_distance_at_most(source_text, &translated, 4) {
++            return Some(format!(
++                "Translation result edit distance is too small. distance: {distance}, input: {source_text}, output: {translated}"
++            ));
++        }
++    }
++    None
++}
++
++pub fn interpret_response(
+@@ -743,44 +774,15 @@
+-        let translated = output_text(&output).unwrap();
+-        let translated = collapse_punctuation(&translated);
+-        let source = collapse_punctuation(&inputs[index]);
+-        let in_tokens = count_tokens(&source);
+-        let out_tokens = count_tokens(&translated);
+-        let same_as_input = !disable_same_text_fallback && source == translated && in_tokens > 10;
+-        let too_long_or_short = in_tokens == 0
+-            || !(0.3 < out_tokens as f64 / in_tokens as f64
+-                && (out_tokens as f64 / in_tokens as f64) < 3.0);
+-        let edit_distance = if !disable_same_text_fallback
+-            && !same_as_input
+-            && !too_long_or_short
+-            && in_tokens > 20
+-        {
+-            levenshtein_distance_at_most(&inputs[index], &translated, 4)
+-        } else {
+-            None
+-        };
+-        let too_similar = edit_distance.is_some();
+-        let valid = !same_as_input && !too_long_or_short && !too_similar;
+-        if valid {
+-            ok_count += 1;
+-            items.push(InterpretedItem {
+-                id: index,
+-                output: translated,
+-                input_index: index,
+-            });
+-        } else if same_as_input {
+-            fallback_count += 1;
+-            fallback_indices.push(index);
+-            fallback_errors.push((
+-                index,
+-                "Translation result is the same as input, fallback.".into(),
+-                true,
+-            ));
+-        } else if too_long_or_short {
+-            fallback_count += 1;
+-            fallback_indices.push(index);
+-            fallback_errors.push((index, format!("Translation result is too long or too short. Input: {in_tokens}, Output: {out_tokens}"), true));
+-        } else if let Some(distance) = edit_distance {
+-            fallback_count += 1;
+-            fallback_indices.push(index);
+-            fallback_errors.push((index, format!("Translation result edit distance is too small. distance: {distance}, input: {}, output: {translated}", inputs[index]), true));
+-        }
++        let translated = collapse_punctuation(&output_text(&output).unwrap());
++        if let Some(error) =
++            quality_rejection(&inputs[index], &translated, disable_same_text_fallback)
++        {
++            fallback_count += 1;
++            fallback_indices.push(index);
++            fallback_errors.push((index, error, true));
++        } else {
++            ok_count += 1;
++            items.push(InterpretedItem {
++                id: index,
++                output: translated,
++                input_index: index,
++            });
++        }
+
+diff --git a/rust/pipeline_stages/src/translation/ordinary.rs b/rust/pipeline_stages/src/translation/ordinary.rs
+--- a/rust/pipeline_stages/src/translation/ordinary.rs
++++ b/rust/pipeline_stages/src/translation/ordinary.rs
+@@ -317,22 +317,26 @@
+-    let mut all_full = true;
+-    let mut patterns = Vec::new();
+-    let (token_patterns, allowed) = placeholder_cleanup_data(input);
+-    for item in &input.placeholders {
+-        match item {
+-            InputPlaceholder::Formula(formula) => {
+-                let pattern = regex.compile(&format!("({})", formula.pattern), true)?;
+-                if regex.find_all(pattern, output)?.is_empty() {
+-                    all_full = false;
+-                }
+-                patterns.push(format!("({})", formula.pattern));
+-            }
+-            InputPlaceholder::Rich(rich) => {
+-                let joined = format!("({}.*?{})", rich.left_pattern, rich.right_pattern);
+-                let pattern = regex.compile(&joined, true)?;
+-                if regex.find_all(pattern, output)?.is_empty() {
+-                    all_full = false;
+-                }
+-                patterns.push(joined);
+-            }
+-        }
+-    }
++    let mut all_full = true;
++    let mut patterns = Vec::new();
++    let mut positions = Vec::with_capacity(input.placeholders.len());
++    let (token_patterns, allowed) = placeholder_cleanup_data(input);
++    for item in &input.placeholders {
++        let pattern_text = match item {
++            InputPlaceholder::Formula(formula) => format!("({})", formula.pattern),
++            InputPlaceholder::Rich(rich) => {
++                format!("({}.*?{})", rich.left_pattern, rich.right_pattern)
++            }
++        };
++        let pattern = regex.compile(&pattern_text, true)?;
++        let matches = regex.find_all(pattern, output)?;
++        if matches.len() != 1 {
++            all_full = false;
++        }
++        if let Some(found) = matches.first() {
++            positions.push(found.start);
++        }
++        patterns.push(pattern_text);
++    }
++    if positions.len() != input.placeholders.len()
++        || positions.windows(2).any(|pair| pair[0] >= pair[1])
++    {
++        all_full = false;
++    }
 diff --git a/rust/py_bridge/src/translation/ordinary.rs b/rust/py_bridge/src/translation/ordinary.rs
 index b902725..5d4c350 100644
 --- a/rust/py_bridge/src/translation/ordinary.rs
