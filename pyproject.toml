@@ -25,6 +25,9 @@ dependencies = [
     "httpx>=0.28.1",
     "tomlkit",
     "pyside6==6.12.1",
+    "winrt-Windows.AI.MachineLearning==3.2.1; sys_platform == 'win32'",
+    "winrt-Windows.Foundation==3.2.1; sys_platform == 'win32'",
+    "winrt-Windows.Foundation.Collections==3.2.1; sys_platform == 'win32'",
 ]
 
 [dependency-groups]

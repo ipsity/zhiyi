@@ -211,6 +211,7 @@ def _translate_wrapper(
                             "hit_pages": layout.hits,
                             "miss_pages": layout.misses,
                         }
+                        metrics["layout_gpu_pages"] = layout.gpu_pages
                 return metrics
 
             async def report_activity():

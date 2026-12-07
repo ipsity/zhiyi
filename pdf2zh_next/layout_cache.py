@@ -17,6 +17,8 @@ from babeldoc.docvision.base_doclayout import DocLayoutModel
 from babeldoc.docvision.base_doclayout import YoloBox
 from babeldoc.docvision.base_doclayout import YoloResult
 
+from pdf2zh_next.layout_gpu import accelerate_layout
+
 logger = logging.getLogger(__name__)
 
 
@@ -103,6 +105,7 @@ class CachedLayoutModel(DocLayoutModel):
         self._model = None
         self.hits = 0
         self.misses = 0
+        self.gpu_pages = 0
 
     def _layout_model(self):
         if self._model is None:
@@ -149,11 +152,17 @@ class CachedLayoutModel(DocLayoutModel):
 
         self.misses += len(pages)
         recorded = []
-        for page, result in self._layout_model().handle_document(
-            pages, mupdf_doc, translate_config, save_debug_image
-        ):
-            recorded.append((page.page_number, _encode(result)))
-            yield page, result
+        model = self._layout_model()
+        with accelerate_layout(model, len(pages)) as gpu:
+            try:
+                for page, result in model.handle_document(
+                    pages, mupdf_doc, translate_config, save_debug_image
+                ):
+                    recorded.append((page.page_number, _encode(result)))
+                    yield page, result
+            finally:
+                if gpu is not None:
+                    self.gpu_pages += gpu.pages
         if [number for number, _ in recorded] == list(pages_by_number):
             self._stage(name, json.dumps(recorded, separators=(",", ":")))
 
