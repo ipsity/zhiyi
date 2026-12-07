@@ -64,12 +64,36 @@ def estimate_tokens(text: str) -> int:
 SINGLE_INPUT = "\n\nNow translate the following text:\n\n"
 _REPAIR_HEADER = "\n\n## Output for this repair\n"
 _REPAIR_INPUT = "\n\n## Here is the input:\n\n"
+_REPAIR_REPLY_RULE = (
+    'Return a JSON array of objects with numeric "id" and translated string "output".'
+)
 _PLACEHOLDER_MARKUP = re.compile(r"(\{v[0-9]+\}|<style id='[0-9]+'>|</style>)")
 _UNEXPECTED_PLACEHOLDER = re.compile(r"\{\s*v\s*[0-9]+\s*\}|<\s*/?\s*style\b", re.I)
 _TEXT_UNITS = re.compile(
     r"<!--.*?-->|<[^>\n]+>|\{[^{}\n]+\}|\[\[.*?\]\]|%%.*?%%|%[sd]|[^\s<\[\{%]+|\s+|.",
     re.DOTALL,
 )
+
+
+def compact_protected_reply_prompt(prompt: str, *, json_mode: bool) -> str:
+    """Shorten the response envelope for a group of protected repairs."""
+    prefix, marker, items = prompt.rpartition(_REPAIR_INPUT)
+    head, section, output = prefix.rpartition(_REPAIR_HEADER)
+    if not marker or not section or _REPAIR_REPLY_RULE not in output:
+        return prompt
+    example = '[[0,"你好"]]'
+    rule = 'Return only a JSON array of pairs of the form [id, "translated text"].'
+    if json_mode:
+        example = '{"translations":' + example + "}"
+        rule = 'Return only a JSON object with a "translations" array of [id, "translated text"] pairs.'
+
+    return (
+        head
+        + section
+        + output.replace(_REPAIR_REPLY_RULE, f"{rule} Example: {example}.", 1)
+        + marker
+        + items
+    )
 
 
 def protected_repair(
@@ -95,8 +119,8 @@ def protected_repair(
         "The numbered entries are consecutive text spans of one paragraph. "
         "A gap between IDs marks a locally preserved formula or style boundary. "
         "Use the surrounding entries as context, and keep each entry's meaning in its own output. "
-        'Return a JSON array of objects with numeric "id" and translated string "output". '
-        "Return each ID exactly once. Do not add formulas, tags, or Markdown."
+        + _REPAIR_REPLY_RULE
+        + " Return each ID exactly once. Do not add formulas, tags, or Markdown."
         + _REPAIR_INPUT
         + json.dumps(spans, ensure_ascii=False, separators=(",", ":"))
     )
@@ -158,8 +182,8 @@ def protected_repair_batch(prompts, budget: ModelBudget | None):
             "Each paragraph contains consecutive text spans ordered by span number. "
             "A gap marks a locally preserved formula or style boundary. Use context "
             "from the same paragraph and keep each span's meaning in its own output. "
-            'Return a JSON array of objects with numeric "id" and translated string "output". '
-            "Return each ID exactly once. Do not add formulas, tags, or Markdown."
+            + _REPAIR_REPLY_RULE
+            + " Return each ID exactly once. Do not add formulas, tags, or Markdown."
             + _REPAIR_INPUT
             + json.dumps(spans, ensure_ascii=False, separators=(",", ":"))
         )

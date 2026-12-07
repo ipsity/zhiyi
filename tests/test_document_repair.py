@@ -7,8 +7,10 @@ import pytest
 from pdf2zh_next.translator.document_checkpoint import DocumentCheckpoint
 from pdf2zh_next.translator.document_checkpoint import batch_reply
 from pdf2zh_next.translator.document_checkpoint import batch_reply_diagnostics
+from pdf2zh_next.translator.document_checkpoint import batch_reply_with_diagnostics
 from pdf2zh_next.translator.model_budget import SINGLE_INPUT
 from pdf2zh_next.translator.model_budget import ModelBudget
+from pdf2zh_next.translator.model_budget import compact_protected_reply_prompt
 from pdf2zh_next.translator.model_budget import estimate_tokens
 from pdf2zh_next.translator.model_budget import protected_repair
 from pdf2zh_next.translator.model_budget import protected_repair_batch
@@ -64,6 +66,28 @@ def test_truncated_batch_keeps_only_complete_rows():
         None,
         None,
     ]
+
+
+def test_truncated_compact_reply_keeps_unique_ids_even_inside_json_mode_envelope():
+    normalized, diagnostic = batch_reply_with_diagnostics(
+        batch(4),
+        '{"translations":[[2,"含有 ] 的内容"],[0,"A"],[1,"B"],'
+        '{"id":1,"output":"重复"},[8,"额外"],[3,"未完',
+    )
+    assert [item["output"] for item in json.loads(normalized)] == [
+        "A",
+        None,
+        "含有 ] 的内容",
+        None,
+    ]
+    assert diagnostic == {
+        "batch_json_parse_errors": 1,
+        "batch_partial_json_recoveries": 1,
+        "batch_missing_items": 1,
+        "batch_duplicate_items": 1,
+        "batch_empty_outputs": 0,
+        "batch_unexpected_items": 1,
+    }
 
 
 @pytest.mark.parametrize("complete_item", [True, False])
@@ -210,6 +234,10 @@ def test_protected_batch_keeps_context_and_layout_per_paragraph():
     )
 
     marker = "## Here is the input:\n\n"
+    compact = compact_protected_reply_prompt(request, json_mode=True)
+    assert 'Example: {"translations":[[0,"你好"]]}' in compact
+    assert compact.split(marker, 1)[1] == request.split(marker, 1)[1]
+    assert '"0":"Section: Optics"' in compact and '"1":"Section: Signals"' in compact
     items = json.loads(request.split(marker, 1)[1])
     reply = json.dumps(
         [

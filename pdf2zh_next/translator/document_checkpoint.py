@@ -1,6 +1,7 @@
 """Resume a desktop translation and reconcile it with BabelDOC's paragraph tracking."""
 
 import json
+import re
 import sqlite3
 from collections import Counter
 from contextlib import closing
@@ -10,6 +11,8 @@ from pathlib import Path
 
 def _complete_array_items(value: str) -> list:
     """Recover the complete prefix of a JSON array cut off mid-response."""
+    if wrapper := re.match(r'^\{\s*"translations"\s*:\s*', value):
+        value = value[wrapper.end() :]
     if not value.startswith("["):
         return []
     rows = []
@@ -22,7 +25,7 @@ def _complete_array_items(value: str) -> list:
             row, position = decoder.raw_decode(value, position)
         except ValueError:
             return rows
-        if not isinstance(row, dict):
+        if not isinstance(row, (dict, list)):
             return rows
         rows.append(row)
         while position < len(value) and value[position].isspace():
@@ -36,84 +39,70 @@ def _batch_items(prompt):
     return json.loads(prompt.split("## Here is the input:\n\n", 1)[1])
 
 
+def _parse_batch_reply(reply):
+    value = reply.strip() if isinstance(reply, str) else ""
+    if value.startswith("```"):
+        value = value.split("\n", 1)[-1].removesuffix("```").strip()
+    malformed = recovered = False
+    try:
+        decoded = json.loads(value)
+    except ValueError:
+        malformed = True
+        decoded = _complete_array_items(value)
+        recovered = bool(decoded)
+    if isinstance(decoded, dict):
+        decoded = (
+            [decoded]
+            if "id" in decoded
+            else next(
+                (items for items in decoded.values() if isinstance(items, list)), []
+            )
+        )
+    rows = []
+    for row in decoded if isinstance(decoded, list) else ():
+        if isinstance(row, dict):
+            key, output = row.get("id"), row.get("output")
+        elif isinstance(row, list) and len(row) == 2:
+            key, output = row
+        else:
+            continue
+        if type(key) is int:
+            rows.append((key, output))
+    return rows, malformed, recovered
+
+
+def _batch_reply_diagnostics(items, rows, malformed, recovered):
+    expected = {item["id"] for item in items}
+    counts = Counter(key for key, _ in rows)
+    return {
+        "batch_json_parse_errors": int(malformed),
+        "batch_partial_json_recoveries": int(recovered),
+        "batch_missing_items": sum(counts.get(key, 0) == 0 for key in expected),
+        "batch_duplicate_items": sum(
+            count - 1 for count in counts.values() if count > 1
+        ),
+        "batch_empty_outputs": sum(
+            key in expected and not (isinstance(output, str) and output.strip())
+            for key, output in rows
+        ),
+        "batch_unexpected_items": sum(
+            count for key, count in counts.items() if key not in expected
+        ),
+    }
+
+
 def batch_reply_diagnostics(prompt, reply):
     """Classify structural batch-response problems without changing recovery."""
-    items = _batch_items(prompt)
-    value = reply.strip() if isinstance(reply, str) else ""
-    if value.startswith("```"):
-        value = value.split("\n", 1)[-1].removesuffix("```").strip()
-    diagnostics = {
-        "batch_json_parse_errors": 0,
-        "batch_partial_json_recoveries": 0,
-        "batch_missing_items": 0,
-        "batch_duplicate_items": 0,
-        "batch_empty_outputs": 0,
-        "batch_unexpected_items": 0,
-    }
-    try:
-        rows = json.loads(value)
-    except ValueError:
-        diagnostics["batch_json_parse_errors"] = 1
-        rows = _complete_array_items(value)
-        diagnostics["batch_partial_json_recoveries"] = int(bool(rows))
-    if isinstance(rows, dict):
-        rows = (
-            [rows]
-            if "id" in rows
-            else next((v for v in rows.values() if isinstance(v, list)), [])
-        )
-    rows = rows if isinstance(rows, list) else []
-    expected = {item["id"] for item in items}
-    counts = Counter(
-        row["id"]
-        for row in rows
-        if isinstance(row, dict) and type(row.get("id")) is int
-    )
-    diagnostics["batch_duplicate_items"] = sum(
-        count - 1 for count in counts.values() if count > 1
-    )
-    diagnostics["batch_unexpected_items"] = sum(
-        count for key, count in counts.items() if key not in expected
-    )
-    diagnostics["batch_missing_items"] = sum(
-        counts.get(key, 0) == 0 for key in expected
-    )
-    diagnostics["batch_empty_outputs"] = sum(
-        1
-        for row in rows
-        if isinstance(row, dict)
-        and type(row.get("id")) is int
-        and row["id"] in expected
-        and not (isinstance(row.get("output"), str) and row["output"].strip())
-    )
-    return diagnostics
+    return _batch_reply_diagnostics(_batch_items(prompt), *_parse_batch_reply(reply))
 
 
-def batch_reply(prompt, reply):
+def _render_batch_reply(items, rows):
     # BabelDOC's batch protocol expects one result per input. A null output
     # requests native single-paragraph fallback without discarding valid siblings.
-    items = _batch_items(prompt)
-    value = reply.strip() if isinstance(reply, str) else ""
-    if value.startswith("```"):
-        value = value.split("\n", 1)[-1].removesuffix("```").strip()
-    try:
-        rows = json.loads(value)
-    except ValueError:
-        rows = _complete_array_items(value)
-    if isinstance(rows, dict):
-        rows = (
-            [rows]
-            if "id" in rows
-            else next((v for v in rows.values() if isinstance(v, list)), [])
-        )
     valid = {}
     counts = Counter()
-    for row in rows if isinstance(rows, list) else ():
-        if not isinstance(row, dict) or type(row.get("id")) is not int:
-            continue
-        key = row["id"]
+    for key, output in rows:
         counts[key] += 1
-        output = row.get("output")
         if isinstance(output, str) and output.strip():
             valid[key] = output
     return json.dumps(
@@ -125,6 +114,19 @@ def batch_reply(prompt, reply):
             for item in items
         ],
         ensure_ascii=False,
+    )
+
+
+def batch_reply(prompt, reply):
+    rows, _, _ = _parse_batch_reply(reply)
+    return _render_batch_reply(_batch_items(prompt), rows)
+
+
+def batch_reply_with_diagnostics(prompt, reply):
+    items = _batch_items(prompt)
+    rows, malformed, recovered = _parse_batch_reply(reply)
+    return _render_batch_reply(items, rows), _batch_reply_diagnostics(
+        items, rows, malformed, recovered
     )
 
 

@@ -16,8 +16,10 @@ from pdf2zh_next.translator.base_translator import BaseTranslator
 from pdf2zh_next.translator.document_checkpoint import DocumentCheckpoint
 from pdf2zh_next.translator.document_checkpoint import batch_reply
 from pdf2zh_next.translator.document_checkpoint import batch_reply_diagnostics
+from pdf2zh_next.translator.document_checkpoint import batch_reply_with_diagnostics
 from pdf2zh_next.translator.model_budget import SINGLE_INPUT
 from pdf2zh_next.translator.model_budget import ModelBudget
+from pdf2zh_next.translator.model_budget import compact_protected_reply_prompt
 from pdf2zh_next.translator.model_budget import estimate_tokens
 from pdf2zh_next.translator.model_budget import protected_repair
 from pdf2zh_next.translator.model_budget import protected_repair_batch
@@ -823,7 +825,14 @@ class OpenAITranslator(BaseTranslator):
             else:
                 self.admission.count_fallback()
             interruption = None
-            messages = [{"role": "user", "content": prompt}]
+            wire_prompt = (
+                compact_protected_reply_prompt(
+                    prompt, json_mode="response_format" in options
+                )
+                if repair_layouts is not None
+                else prompt
+            )
+            messages = [{"role": "user", "content": wire_prompt}]
             if streaming:
                 if self._stream_usage:
                     options["stream_options"] = {"include_usage": True}
@@ -860,19 +869,15 @@ class OpenAITranslator(BaseTranslator):
             tokens, estimate = _completion_tokens(
                 getattr(completion, "usage", None), text
             )
+            if batch or repair_layouts is not None:
+                text, diagnostics = batch_reply_with_diagnostics(prompt, text)
+                self.admission.record_batch_reply_diagnostics(diagnostics)
             if batch:
-                self.admission.record_batch_reply_diagnostics(
-                    batch_reply_diagnostics(prompt, text)
-                )
-                text = batch_reply(prompt, text)
                 if interruption and not any(row["output"] for row in json.loads(text)):
                     return interruption, "", None, False, 0, False
             elif repair_layouts is not None:
-                self.admission.record_batch_reply_diagnostics(
-                    batch_reply_diagnostics(prompt, text)
-                )
                 restored = restore_protected_batch(
-                    prompt, repair_layouts, json.loads(batch_reply(prompt, text))
+                    prompt, repair_layouts, json.loads(text)
                 )
                 if any(item is None for item in restored):
                     self.admission.record_request_error("invalid_protected_repair")

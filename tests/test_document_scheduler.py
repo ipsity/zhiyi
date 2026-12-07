@@ -84,6 +84,9 @@ def test_placeholder_repair_resumes_without_resending_the_ordinary_batch(
             protected = "## Output for this repair" in prompt
             rows = json.loads(prompt.split(_BATCH_INPUT, 1)[1])
             grouped = protected and "paragraph" in rows[0]
+            assert (
+                "Return only a JSON array of pairs of the form" in prompt
+            ) == grouped
             request_types.append(
                 "grouped" if grouped else "protected" if protected else "batch"
             )
@@ -100,13 +103,16 @@ def test_placeholder_repair_resumes_without_resending_the_ordinary_batch(
                 elif protected:
                     retried_inputs.extend(row["input"] for row in rows)
                 translated = [
-                    {
-                        "id": row["id"],
-                        "output": "用于校验的中文译文。"
-                        * max(1, len(row["input"]) // 40),
-                    }
+                    [
+                        row["id"],
+                        "用于校验的中文译文。" * max(1, len(row["input"]) // 40),
+                    ]
                     for row in reversed(rows)
                 ]
+                if not grouped:
+                    translated = [
+                        {"id": key, "output": output} for key, output in translated
+                    ]
                 status, result = (
                     200,
                     {
