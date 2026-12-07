@@ -300,6 +300,23 @@ def test_repair_reuses_the_successful_sibling(tmp_path):
     assert fractions == [1]
 
 
+def test_checkpoint_remembers_placeholder_repairs_only_for_matching_context(tmp_path):
+    path = tmp_path / "checkpoint.sqlite"
+    checkpoint = DocumentCheckpoint(path)
+    checkpoint.save_placeholder_repairs(["context-a/0/1"])
+    checkpoint.save_paragraphs([("context-a/0/2", "已完成的译文", False)])
+
+    resumed = DocumentCheckpoint(path)
+    keys = ["context-a/0/1", "context-a/0/2", "context-b/0/1"]
+    assert resumed.load_paragraphs(keys) == [
+        (None, True),
+        (("已完成的译文", False), False),
+        (None, False),
+    ]
+    resumed.save_paragraphs([("context-a/0/1", "恢复了公式的译文", True)])
+    assert checkpoint.load_paragraphs(keys[:1]) == [(("恢复了公式的译文", True), False)]
+
+
 def test_reconcile_uses_stable_id_and_actual_request_item_after_regrouping(tmp_path):
     checkpoint = DocumentCheckpoint(tmp_path / "run.sqlite")
     prompt = batch(2)

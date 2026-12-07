@@ -147,6 +147,9 @@ class DocumentCheckpoint:
                 "CREATE TABLE IF NOT EXISTS paragraphs "
                 "(key TEXT PRIMARY KEY, value TEXT NOT NULL, fallback INTEGER NOT NULL)"
             )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS placeholder_repairs (key TEXT PRIMARY KEY)"
+            )
 
     def connect(self):
         return sqlite3.connect(self.path, timeout=30, isolation_level=None)
@@ -253,22 +256,41 @@ class DocumentCheckpoint:
             ).fetchone()
 
     def load_paragraphs(self, keys):
+        """Read saved translations and pending repair decisions for these cache keys."""
         with closing(self.connect()) as db:
             results = []
             for key in keys:
-                row = db.execute(
-                    "SELECT value, fallback FROM paragraphs WHERE key=?",
+                text, fallback, repair = db.execute(
+                    "WITH lookup(key) AS (VALUES (?)) "
+                    "SELECT p.value, p.fallback, r.key IS NOT NULL FROM lookup "
+                    "LEFT JOIN paragraphs p USING (key) "
+                    "LEFT JOIN placeholder_repairs r USING (key)",
                     (self.key(key),),
                 ).fetchone()
-                results.append((row[0], bool(row[1])) if row else None)
+                results.append(
+                    ((text, bool(fallback)) if text is not None else None, bool(repair))
+                )
             return results
 
+    def save_placeholder_repairs(self, keys):
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            db.executemany(
+                "INSERT OR IGNORE INTO placeholder_repairs VALUES (?)",
+                ((self.key(key),) for key in keys),
+            )
+
     def save_paragraphs(self, rows):
+        hashed = [(self.key(key), text, fallback) for key, text, fallback in rows]
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             db.executemany(
                 "INSERT OR REPLACE INTO paragraphs VALUES (?,?,?)",
-                ((self.key(key), text, fallback) for key, text, fallback in rows),
+                hashed,
+            )
+            db.executemany(
+                "DELETE FROM placeholder_repairs WHERE key=?",
+                ((key,) for key, _, _ in hashed),
             )
 
     def translate(self, prompt, batch, fetch, report_fraction):

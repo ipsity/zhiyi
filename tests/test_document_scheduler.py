@@ -32,6 +32,124 @@ def test_protected_repair_layout_crosses_babeldoc_bridge():
     translator.document_request.assert_called_once_with("prompt", repair_layout=layout)
 
 
+@pytest.mark.usefixtures("native_pdf_assets")
+def test_placeholder_repair_resumes_without_resending_the_ordinary_batch(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "formulas.pdf"
+    with pymupdf.open() as pdf:
+        page = pdf.new_page()
+        for index in range(5):
+            y = 70 + index * 125
+            before = f"Study group R{index} reports a useful measurement at "
+            formula = 1 <= index <= 3
+            font = "cour" if formula else "helv"
+            middle = "x+y" if formula else "the controlled site"
+            x = 66 + pymupdf.get_text_length(before, fontname="helv", fontsize=11)
+            end = x + pymupdf.get_text_length(middle, fontname=font, fontsize=11)
+            page.insert_text((66, y), before, fontsize=11)
+            page.insert_text((x, y), middle, fontname=font, fontsize=11)
+            page.insert_text((end, y), " under these conditions.", fontsize=11)
+            assert (
+                page.insert_textbox(
+                    (66, y + 3, 535, y + 100),
+                    "These observations compare a sequence of controlled conditions with "
+                    "the predicted value. All lengths were recorded with the same units "
+                    "and compared against the independent observations.",
+                    fontsize=11,
+                )
+                >= 0
+            )
+        pdf.save(source)
+
+    make_settings = desktop.SettingsModel
+
+    def formula_settings(**kwargs):
+        settings = make_settings(**kwargs)
+        settings.pdf.formular_font_pattern = "Courier"
+        return settings
+
+    monkeypatch.setattr(desktop, "SettingsModel", formula_settings)
+    monkeypatch.setattr(desktop, "DEFAULT_CONFIG_DIR", tmp_path / "state")
+    request_types = []
+
+    class Handler(BaseHTTPRequestHandler):
+        interrupt = True
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            prompt = body["messages"][-1]["content"]
+            protected = "## Output for this repair" in prompt
+            request_types.append("protected" if protected else "batch")
+            rows = json.loads(prompt.split(_BATCH_INPUT, 1)[1])
+            if protected:
+                assert all(not re.search(r"\{v\d+\}", row["input"]) for row in rows)
+            if protected and self.interrupt:
+                status, result = 401, {"error": {"message": "Simulated interruption"}}
+            else:
+                translated = [
+                    {
+                        "id": row["id"],
+                        "output": "用于校验的中文译文。"
+                        * max(1, len(row["input"]) // 40),
+                    }
+                    for row in rows
+                ]
+                status, result = (
+                    200,
+                    {
+                        "choices": [
+                            {
+                                "finish_reason": "stop",
+                                "message": {"content": json.dumps(translated)},
+                            }
+                        ]
+                    },
+                )
+            payload = json.dumps(result).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *_):
+            pass
+
+    async def run(api, output):
+        return [
+            event
+            async for event in desktop.TranslationService(
+                fixed_concurrency=1
+            ).translate([source], output, api)
+        ][-1]
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            api = ApiSettings(
+                f"http://127.0.0.1:{server.server_port}/v1", "mock", "mock"
+            )
+            first = asyncio.run(run(api, tmp_path / "interrupted"))
+            assert first["type"] == "error"
+            assert request_types == ["batch", "protected"]
+            Handler.interrupt = False
+            request_types.clear()
+            resumed = asyncio.run(run(api, tmp_path / "resumed"))
+        finally:
+            server.shutdown()
+            thread.join()
+
+    assert resumed["type"] == "finish", resumed
+    assert resumed["total"] == 5 and resumed["pending"] == 0
+    assert request_types == ["protected"] * 3
+    assert (
+        resumed["stats"]["passes"][-1]["batch_feedback"]["resumed_placeholder_repairs"]
+        == 3
+    )
+
+
 def _make_document(path, *, replace_last=False):
     with pymupdf.open() as pdf:
         for page in range(12):

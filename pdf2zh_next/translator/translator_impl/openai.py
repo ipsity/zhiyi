@@ -669,7 +669,7 @@ class OpenAITranslator(BaseTranslator):
         rows = (
             self.checkpoint.load_paragraphs(keys)
             if self.checkpoint
-            else [None] * len(keys)
+            else [(None, False)] * len(keys)
         )
         saved = self.checkpoint.read_batch(prompt) if self.checkpoint else None
         reply = saved[0] if saved else None
@@ -682,6 +682,10 @@ class OpenAITranslator(BaseTranslator):
     def document_save(self, rows):
         if self.checkpoint and rows:
             self.checkpoint.save_paragraphs(rows)
+
+    def document_save_placeholder_repairs(self, keys):
+        if self.checkpoint and keys:
+            self.checkpoint.save_placeholder_repairs(keys)
 
     def document_cache_reply(self, prompt, reply):
         if not self.ignore_cache and reply.strip():

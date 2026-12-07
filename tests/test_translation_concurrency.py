@@ -14,6 +14,7 @@ from openai import OpenAI
 from pdf2zh_next.config.model import SettingsModel
 from pdf2zh_next.config.model import TranslationSettings
 from pdf2zh_next.config.translate_engine_model import OpenAISettings
+from pdf2zh_next.const import BABELDOC_SCHEDULER_ABI
 from pdf2zh_next.high_level import create_babeldoc_config
 from pdf2zh_next.translator.rate_limiter.adaptive import AdaptiveLimiter
 from pdf2zh_next.translator.rate_limiter.qps_rate_limiter import QPSRateLimiter
@@ -30,11 +31,15 @@ def test_old_native_scheduler_is_rejected_before_creating_translator(
         translate_engine_settings=OpenAISettings(openai_api_key="test")
     )
     settings._paragraph_report = tmp_path / "translation-tracking.json"
-    monkeypatch.setattr(_rust_il, "ZHIYI_PAGE_BATCHING", 14, raising=False)
+    previous_abi = BABELDOC_SCHEDULER_ABI - 1
+    monkeypatch.setattr(_rust_il, "ZHIYI_PAGE_BATCHING", previous_abi, raising=False)
     create_translator = Mock()
     monkeypatch.setattr("pdf2zh_next.high_level.get_translator", create_translator)
 
-    with pytest.raises(RuntimeError, match="需要调度接口 15，当前为 14"):
+    with pytest.raises(
+        RuntimeError,
+        match=f"需要调度接口 {BABELDOC_SCHEDULER_ABI}，当前为 {previous_abi}",
+    ):
         create_babeldoc_config(settings, tmp_path / "sample.pdf")
     create_translator.assert_not_called()
 
