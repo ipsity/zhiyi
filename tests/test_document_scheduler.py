@@ -72,6 +72,8 @@ def test_placeholder_repair_resumes_without_resending_the_ordinary_batch(
     monkeypatch.setattr(desktop, "SettingsModel", formula_settings)
     monkeypatch.setattr(desktop, "DEFAULT_CONFIG_DIR", tmp_path / "state")
     request_types = []
+    omitted_inputs = []
+    retried_inputs = []
 
     class Handler(BaseHTTPRequestHandler):
         interrupt = True
@@ -80,27 +82,37 @@ def test_placeholder_repair_resumes_without_resending_the_ordinary_batch(
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             prompt = body["messages"][-1]["content"]
             protected = "## Output for this repair" in prompt
-            request_types.append("protected" if protected else "batch")
             rows = json.loads(prompt.split(_BATCH_INPUT, 1)[1])
+            grouped = protected and "paragraph" in rows[0]
+            request_types.append(
+                "grouped" if grouped else "protected" if protected else "batch"
+            )
             if protected:
                 assert all(not re.search(r"\{v\d+\}", row["input"]) for row in rows)
             if protected and self.interrupt:
                 status, result = 401, {"error": {"message": "Simulated interruption"}}
             else:
+                if grouped:
+                    omitted_inputs.extend(
+                        row["input"] for row in rows if row["paragraph"] == 1
+                    )
+                    rows = [row for row in rows if row["paragraph"] != 1]
+                elif protected:
+                    retried_inputs.extend(row["input"] for row in rows)
                 translated = [
                     {
                         "id": row["id"],
                         "output": "用于校验的中文译文。"
                         * max(1, len(row["input"]) // 40),
                     }
-                    for row in rows
+                    for row in reversed(rows)
                 ]
                 status, result = (
                     200,
                     {
                         "choices": [
                             {
-                                "finish_reason": "stop",
+                                "finish_reason": "length" if grouped else "stop",
                                 "message": {"content": json.dumps(translated)},
                             }
                         ]
@@ -133,7 +145,7 @@ def test_placeholder_repair_resumes_without_resending_the_ordinary_batch(
             )
             first = asyncio.run(run(api, tmp_path / "interrupted"))
             assert first["type"] == "error"
-            assert request_types == ["batch", "protected"]
+            assert request_types == ["batch", "grouped"]
             Handler.interrupt = False
             request_types.clear()
             resumed = asyncio.run(run(api, tmp_path / "resumed"))
@@ -143,11 +155,12 @@ def test_placeholder_repair_resumes_without_resending_the_ordinary_batch(
 
     assert resumed["type"] == "finish", resumed
     assert resumed["total"] == 5 and resumed["pending"] == 0
-    assert request_types == ["protected"] * 3
-    assert (
-        resumed["stats"]["passes"][-1]["batch_feedback"]["resumed_placeholder_repairs"]
-        == 3
-    )
+    assert request_types == ["grouped", "protected"]
+    assert omitted_inputs and retried_inputs == omitted_inputs
+    feedback = resumed["stats"]["passes"][-1]["batch_feedback"]
+    assert feedback["resumed_placeholder_repairs"] == 3
+    assert feedback["protected_repair_batches"] == 1
+    assert feedback["grouped_protected_repairs"] == 3
 
 
 def _make_document(path, *, replace_last=False):

@@ -19,6 +19,8 @@ from pdf2zh_next.translator.model_budget import SINGLE_INPUT
 from pdf2zh_next.translator.model_budget import ModelBudget
 from pdf2zh_next.translator.model_budget import estimate_tokens
 from pdf2zh_next.translator.model_budget import protected_repair
+from pdf2zh_next.translator.model_budget import protected_repair_batch
+from pdf2zh_next.translator.model_budget import restore_protected_batch
 from pdf2zh_next.translator.model_budget import restore_protected_repair
 from pdf2zh_next.translator.model_budget import split_single_prompt
 from pdf2zh_next.translator.rate_limiter.adaptive import MAX_ADAPTIVE_REQUESTS
@@ -665,6 +667,9 @@ class OpenAITranslator(BaseTranslator):
             for part, output in self.document_single_parts(instruction + "\n" + prompt)
         ]
 
+    def document_repair_batch(self, prompts):
+        return protected_repair_batch(prompts, self.model_budget)
+
     def document_cached(self, prompt, keys, batch):
         rows = (
             self.checkpoint.load_paragraphs(keys)
@@ -692,7 +697,15 @@ class OpenAITranslator(BaseTranslator):
             self.cache.set(f"document-v2:{self.document_cache_scope}\n{prompt}", reply)
 
     def document_request(
-        self, prompt, source_tokens, output, batch, permit, *, repair_layout=None
+        self,
+        prompt,
+        source_tokens,
+        output,
+        batch,
+        permit,
+        *,
+        repair_layout=None,
+        repair_layouts=None,
     ):
         """Perform one HTTP attempt. Return retry and completeness signals to Rust."""
         native = _scheduled_request.set(True)
@@ -701,7 +714,9 @@ class OpenAITranslator(BaseTranslator):
         rate_limit_kind, retry_after = None, None
         option = self._output_option
         options = self.options.copy()
-        if self.enable_json_mode and (batch or repair_layout is not None):
+        if self.enable_json_mode and (
+            batch or repair_layout is not None or repair_layouts is not None
+        ):
             options["response_format"] = {"type": "json_object"}
         if output and option:
             options[option] = output
@@ -733,6 +748,16 @@ class OpenAITranslator(BaseTranslator):
                     batch_reply_diagnostics(prompt, text)
                 )
                 text = batch_reply(prompt, text)
+            elif repair_layouts is not None:
+                self.admission.record_batch_reply_diagnostics(
+                    batch_reply_diagnostics(prompt, text)
+                )
+                restored = restore_protected_batch(
+                    prompt, repair_layouts, json.loads(batch_reply(prompt, text))
+                )
+                if any(item is None for item in restored):
+                    self.admission.record_request_error("invalid_protected_repair")
+                text = json.dumps(restored, ensure_ascii=False)
             elif repair_layout is not None:
                 text = restore_protected_repair(
                     repair_layout, json.loads(batch_reply(prompt, text))

@@ -9,6 +9,10 @@ from pdf2zh_next.translator.document_checkpoint import batch_reply
 from pdf2zh_next.translator.document_checkpoint import batch_reply_diagnostics
 from pdf2zh_next.translator.model_budget import SINGLE_INPUT
 from pdf2zh_next.translator.model_budget import ModelBudget
+from pdf2zh_next.translator.model_budget import estimate_tokens
+from pdf2zh_next.translator.model_budget import protected_repair
+from pdf2zh_next.translator.model_budget import protected_repair_batch
+from pdf2zh_next.translator.model_budget import restore_protected_batch
 from pdf2zh_next.translator.rate_limiter.adaptive import AdaptiveLimiter
 from test_translation_concurrency import _make_translator
 
@@ -60,6 +64,51 @@ def test_truncated_batch_keeps_only_complete_rows():
         None,
         None,
     ]
+
+
+def test_protected_batch_keeps_context_and_layout_per_paragraph():
+    budget = ModelBudget(4096, 3072, "conservative")
+    first, second = [
+        protected_repair(
+            f"Translate the document into Chinese.\nSection: {section}"
+            + SINGLE_INPUT
+            + text,
+            budget,
+        )
+        for section, text in (
+            ("Optics", "before {v0} after"),
+            ("Signals", "start <style id='3'>inside</style> end"),
+        )
+    ]
+    prompts = [first[0], second[0]]
+    count, request, output_limit = protected_repair_batch(prompts, budget)
+    assert count == 2
+    assert request.count("Translate the document into Chinese.") == 1
+    assert '"0":"Section: Optics"' in request and '"1":"Section: Signals"' in request
+    assert "{v0}" not in request and "<style id='3'>" not in request
+    assert estimate_tokens(request) + output_limit + 96 <= budget.context_tokens
+    longer = [
+        protected_repair(
+            "Translate into Chinese." + SINGLE_INPUT + ("before {v0} " + "after " * 38),
+            budget,
+        )[0]
+    ] * 2
+    assert (
+        protected_repair_batch(longer, ModelBudget(1024, 256, "conservative")) is None
+    )
+
+    marker = "## Here is the input:\n\n"
+    items = json.loads(request.split(marker, 1)[1])
+    reply = json.dumps(
+        [
+            {"id": item["id"], "output": "前" if item["span"] == 0 else "后"}
+            for item in reversed(items)
+            if item["paragraph"] == 0 or item["span"] == 0
+        ]
+    )
+    assert restore_protected_batch(
+        request, [first[2], second[2]], json.loads(batch_reply(request, reply))
+    ) == ["前 {v0} 后", None]
 
 
 @pytest.mark.parametrize("problem", [None, "missing", "duplicate", "invented_marker"])

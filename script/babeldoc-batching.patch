@@ -990,14 +990,14 @@ index 4eedfbb..76482c7 100644
                  .map_err(|e| BridgeError::new_err(e.to_string()))
                  .and_then(|runtime| call(&runtime, &progress));
 diff --git a/rust/py_bridge/src/lib.rs b/rust/py_bridge/src/lib.rs
-index 8980450..47c206d 100644
+index 8980450..4d26a4f 100644
 --- a/rust/py_bridge/src/lib.rs
 +++ b/rust/py_bridge/src/lib.rs
 @@ -22,6 +22,7 @@ pub mod writer;
  
  #[pymodule]
  fn _rust_il(module: &Bound<'_, PyModule>) -> PyResult<()> {
-+    module.add("ZHIYI_PAGE_BATCHING", 16)?;
++    module.add("ZHIYI_PAGE_BATCHING", 17)?;
      module.add(
          "ParserResourceLimitError",
          module
@@ -1145,7 +1145,7 @@ index a9b948e..d6a80e4 100644
  }
  
 diff --git a/rust/py_bridge/src/translation/llm_only.rs b/rust/py_bridge/src/translation/llm_only.rs
-index 822cc61..2eb038f 100644
+index 822cc61..3bd6a31 100644
 --- a/rust/py_bridge/src/translation/llm_only.rs
 +++ b/rust/py_bridge/src/translation/llm_only.rs
 @@ -1,10 +1,11 @@
@@ -1223,7 +1223,7 @@ index 822cc61..2eb038f 100644
  
  #[derive(Clone)]
  struct Work {
-@@ -46,42 +77,195 @@ struct Work {
+@@ -46,42 +77,247 @@ struct Work {
      local_title_context: Option<(String, String)>,
      inputs: Vec<String>,
      prepare_error: Option<String>,
@@ -1266,6 +1266,7 @@ index 822cc61..2eb038f 100644
 -        message: String,
 +enum Payload {
 +    Batch(Work),
++    Repairs(Vec<Queued>),
 +    Single {
 +        id: ParagraphId,
 +        path: Vec<usize>,
@@ -1328,6 +1329,57 @@ index 822cc61..2eb038f 100644
 +        task.repair_layout = repair_layout;
 +        task
 +    }
++
++    fn can_group_repair(&self, now: Instant) -> bool {
++        self.repair_layout.is_some()
++            && !self.regrouped
++            && self.attempts == 0
++            && self.ready_at <= now
++    }
++}
++
++fn group_protected_repairs(
++    engine: &Py<PyAny>,
++    task: Queued,
++    queue: &mut VecDeque<Queued>,
++    remaining: &mut usize,
++    now: Instant,
++) -> PyResult<Queued> {
++    let indexes: Vec<_> = queue
++        .iter()
++        .take((*remaining).min(64))
++        .enumerate()
++        .filter(|(_, candidate)| candidate.can_group_repair(now))
++        .map(|(index, _)| index)
++        .collect();
++    if indexes.is_empty() {
++        return Ok(task);
++    }
++    let prompts: Vec<_> = std::iter::once(task.prompt.as_str())
++        .chain(indexes.iter().map(|&index| queue[index].prompt.as_str()))
++        .collect();
++    let plan: Option<(usize, String, usize)> = Python::attach(|py| {
++        engine
++            .bind(py)
++            .call_method1("document_repair_batch", (prompts,))?
++            .extract()
++    })?;
++    let Some((size, prompt, output)) = plan else {
++        return Ok(task);
++    };
++    let queued_at = task.queued_at;
++    let mut members: Vec<_> = indexes[..size - 1]
++        .iter()
++        .rev()
++        .map(|&index| queue.remove(index).expect("selected repair is queued"))
++        .collect();
++    members.push(task);
++    members.reverse();
++    *remaining -= size - 1;
++    let tokens = members.iter().map(|member| member.tokens).sum();
++    let mut grouped = Queued::new(Payload::Repairs(members), prompt, tokens, Some(output));
++    grouped.queued_at = queued_at;
++    Ok(grouped)
 +}
 +
 +struct Single {
@@ -1445,7 +1497,7 @@ index 822cc61..2eb038f 100644
  }
  
  fn py_error(error: impl std::fmt::Display) -> PyErr {
-@@ -174,34 +358,12 @@ pub(crate) fn materialize_applied_paragraph(
+@@ -174,34 +410,12 @@ pub(crate) fn materialize_applied_paragraph(
      }
  }
  
@@ -1481,7 +1533,7 @@ index 822cc61..2eb038f 100644
  ) -> PyResult<(Py<PyTuple>, Py<PyDict>)> {
      let args = PyTuple::new(py, [text])?.unbind();
      let params = PyDict::new(py);
-@@ -209,6 +371,9 @@ fn request_args(
+@@ -209,6 +423,9 @@ fn request_args(
      if json_mode {
          params.set_item("request_json_mode", true)?;
      }
@@ -1491,7 +1543,7 @@ index 822cc61..2eb038f 100644
      let kwargs = PyDict::new(py);
      kwargs.set_item("rate_limit_params", params)?;
      Ok((args, kwargs.unbind()))
-@@ -221,6 +386,7 @@ fn pages_and_jobs(
+@@ -221,6 +438,7 @@ fn pages_and_jobs(
      patterns: &ordinary_stage::PlaceholderPatterns,
      allow_rich: bool,
      min_text_length: usize,
@@ -1499,7 +1551,7 @@ index 822cc61..2eb038f 100644
      mapper: &FontMapperHandle,
  ) -> PyResult<(
      Vec<Vec<stage::ParagraphFacts>>,
-@@ -239,6 +405,7 @@ fn pages_and_jobs(
+@@ -239,6 +457,7 @@ fn pages_and_jobs(
          allow_rich,
          min_text_length,
          true,
@@ -1507,7 +1559,7 @@ index 822cc61..2eb038f 100644
          mapper,
      )?;
      let mut pages = page_lengths
-@@ -246,6 +413,7 @@ fn pages_and_jobs(
+@@ -246,6 +465,7 @@ fn pages_and_jobs(
          .map(|length| vec![None; *length])
          .collect::<Vec<Vec<Option<stage::ParagraphFacts>>>>();
      for job in &jobs {
@@ -1515,7 +1567,7 @@ index 822cc61..2eb038f 100644
          pages[job.page][job.paragraph] = Some(stage::ParagraphFacts {
              debug_id: job.debug_id.clone(),
              unicode: job.unicode_present.then(|| job.text.clone()),
-@@ -255,6 +423,8 @@ fn pages_and_jobs(
+@@ -255,6 +475,8 @@ fn pages_and_jobs(
              placeholder_only: job.placeholder_only,
              invisible_metadata: job.invisible_metadata,
              box_y2: job.box_y2,
@@ -1524,7 +1576,7 @@ index 822cc61..2eb038f 100644
              title: job.title_paragraph,
          });
      }
-@@ -294,13 +464,35 @@ pub fn process(
+@@ -294,13 +516,35 @@ pub fn process(
      config: &Bound<'_, PyAny>,
      shared_context: &Bound<'_, PyAny>,
      mapper: &FontMapperHandle,
@@ -1562,7 +1614,7 @@ index 822cc61..2eb038f 100644
      let root = crate::shared_context::root_from_handle(shared_context)?;
      let initial_first = root.first_paragraph().map(|title| {
          (
-@@ -343,6 +535,7 @@ pub fn process(
+@@ -343,6 +587,7 @@ pub fn process(
          &patterns,
          !disable_rich,
          min_length,
@@ -1570,7 +1622,7 @@ index 822cc61..2eb038f 100644
          mapper,
      )?;
      let first_title = jobs.iter().find(|job| job.title_paragraph).map(|job| {
-@@ -398,10 +591,31 @@ pub fn process(
+@@ -398,10 +643,31 @@ pub fn process(
      for job in jobs {
          by_id.insert((job.page, job.paragraph), job);
      }
@@ -1604,7 +1656,7 @@ index 822cc61..2eb038f 100644
          let work_jobs = batch
              .paragraphs
              .iter()
-@@ -409,19 +623,10 @@ pub fn process(
+@@ -409,19 +675,10 @@ pub fn process(
              .collect::<Vec<_>>();
          let mut inputs = Vec::new();
          let mut json_items = Vec::new();
@@ -1628,7 +1680,7 @@ index 822cc61..2eb038f 100644
                  continue;
              }
              let label = job.layout_label.clone();
-@@ -430,16 +635,28 @@ pub fn process(
+@@ -430,16 +687,28 @@ pub fn process(
                  .flatten();
              inputs.push(input.text.clone());
              json_items.push((input.text.clone(), label, hint));
@@ -1661,7 +1713,7 @@ index 822cc61..2eb038f 100644
              (
                  first.and_then(|job| job.title.as_ref()),
                  last.and_then(|job| job.local_title.as_ref()),
-@@ -457,137 +674,275 @@ pub fn process(
+@@ -457,137 +726,275 @@ pub fn process(
              title,
              local_title,
              &glossaries,
@@ -2041,7 +2093,7 @@ index 822cc61..2eb038f 100644
              let progress = progress_run
                  .start(
                      monitor,
-@@ -596,461 +951,858 @@ pub fn process(
+@@ -596,461 +1003,918 @@ pub fn process(
                      Duration::from_millis(30),
                  )
                  .map_err(ProgressError::into_python)?;
@@ -2083,6 +2135,8 @@ index 822cc61..2eb038f 100644
 +                let mut response_splits = 0;
 +                let mut direct_repairs = 0;
 +                let mut resumed_repairs = 0;
++                let mut repair_batches = 0;
++                let mut grouped_repairs = 0;
 +                let engine = controller.as_ref().map(|(_, engine)| engine);
 +                let gate = controller.as_ref().map(|(gate, _)| gate);
 +                let accept = |id: ParagraphId,
@@ -2601,6 +2655,11 @@ index 822cc61..2eb038f 100644
 -                        let Some(input) = job.input.clone() else {
 -                            progress.report(1, None).map_err(|e| e.into_python())?;
 -                            continue;
++                        if task.can_group_repair(now) && let Some(engine) = engine {
++                            task = group_protected_repairs(
++                                engine, task, &mut queue, &mut remaining, now,
++                            )?;
++                        }
 +                        let batch = matches!(task.payload, Payload::Batch(_));
 +                        let (permit, output) = if let Some(gate) = gate {
 +                            let result = Python::attach(|py| -> PyResult<_> {
@@ -2642,6 +2701,10 @@ index 822cc61..2eb038f 100644
 -                            let slot = match work.batch.kind {
 -                                stage::GroupKind::Page => {
 -                                    &mut result_tracking.page[id.page].paragraph[id.index]
++                        if task.attempts == 0 && let Payload::Repairs(members) = &task.payload {
++                            repair_batches += 1;
++                            grouped_repairs += members.len();
++                        }
 +                        task.attempts = task.attempts.saturating_add(1);
 +                        next_request += 1;
 +                        task.request_id = Some(next_request);
@@ -2661,6 +2724,18 @@ index 822cc61..2eb038f 100644
 +                                    let kwargs = if let Some(layout) = &task.repair_layout {
 +                                        let kwargs = PyDict::new(py);
 +                                        kwargs.set_item("repair_layout", layout)?;
++                                        Some(kwargs.unbind())
++                                    } else if let Payload::Repairs(members) = &task.payload {
++                                        let layouts: Vec<_> = members
++                                            .iter()
++                                            .map(|member| {
++                                                member.repair_layout
++                                                    .as_deref()
++                                                    .expect("protected repair layout")
++                                            })
++                                            .collect();
++                                        let kwargs = PyDict::new(py);
++                                        kwargs.set_item("repair_layouts", layouts)?;
 +                                        Some(kwargs.unbind())
 +                                    } else {
 +                                        None
@@ -2965,12 +3040,42 @@ index 822cc61..2eb038f 100644
 -                            else {
 -                                progress.report(1, None).map_err(|e| e.into_python())?;
 -                                continue;
--                            };
++                        Payload::Repairs(members) => {
++                            let translations: Vec<Option<String>> = if status == "ok" {
++                                serde_json::from_str(&text).map_err(py_error)?
++                            } else {
++                                Vec::new()
+                             };
 -                            let text = request.text.clone();
 -                            if text.chars().count() < min_length {
 -                                progress.report(1, None).map_err(|e| e.into_python())?;
 -                                continue;
--                            }
++                            let mut translations = translations.into_iter();
++                            for mut member in members {
++                                let Payload::Single { id, .. } = member.payload else {
++                                    unreachable!("only single protected requests are grouped")
++                                };
++                                let state = &singles[&id];
++                                if let Some(translation) = translations.next().flatten()
++                                    && accept(
++                                        id,
++                                        &translation,
++                                        true,
++                                        &state.prompt,
++                                        None,
++                                        &mut tracking,
++                                        &mut applied,
++                                    )? == Acceptance::Applied
++                                {
++                                    useful += count(&state.input.text);
++                                    served += 1;
++                                    saved.push((keys[&id].clone(), translation, true));
++                                    singles.remove(&id);
++                                } else {
++                                    member.regrouped = true;
++                                    queue.push_back(member);
++                                }
+                             }
 -                            let (fallback_title, fallback_local) = (
 -                                work.title_context.as_ref(),
 -                                work.local_title_context.as_ref(),
@@ -3030,6 +3135,7 @@ index 822cc61..2eb038f 100644
 -                                            tracker_group: indices.1,
 -                                            tracker_index: indices.2,
 -                                        })))
++                        }
 +                        Payload::Single {
 +                            id,
 +                            path,
@@ -3094,7 +3200,9 @@ index 822cc61..2eb038f 100644
 +                                        }) =>
 +                                    {
 +                                        return Err(error);
-+                                    }
+                                     }
+-                                    Err(crate::callbacks::CallbackError::Bridge(error)) => {
+-                                        Err(py_error(error))
 +                                    _ => {}
 +                                }
 +                            }
@@ -3126,9 +3234,7 @@ index 822cc61..2eb038f 100644
 +                                    saved.push((keys[&id].clone(), joined.clone(), true));
 +                                    if state.prompt == task.prompt {
 +                                        cache_reply = Some(joined);
-                                     }
--                                    Err(crate::callbacks::CallbackError::Bridge(error)) => {
--                                        Err(py_error(error))
++                                    }
 +                                } else if state.can_repair() && let Some(engine) = engine {
 +                                    let repair_attempt = state.repair_attempts + 1;
 +                                    let parts = Python::attach(|py| {
@@ -3237,6 +3343,8 @@ index 822cc61..2eb038f 100644
 +                        response_splits,
 +                        direct_repairs,
 +                        resumed_repairs,
++                        repair_batches,
++                        grouped_repairs,
 +                    ),
 +                ))
              });
@@ -3308,11 +3416,13 @@ index 822cc61..2eb038f 100644
 +        stats.set_item("response_splits", batch_feedback.2)?;
 +        stats.set_item("direct_placeholder_repairs", batch_feedback.3)?;
 +        stats.set_item("resumed_placeholder_repairs", batch_feedback.4)?;
++        stats.set_item("protected_repair_batches", batch_feedback.5)?;
++        stats.set_item("grouped_protected_repairs", batch_feedback.6)?;
 +        config.setattr("_zhiyi_batch_feedback", stats)?;
      }
  
      let sf_pages = std::mem::take(document.pages_mut());
-@@ -1063,7 +1815,7 @@ pub fn process(
+@@ -1063,7 +1927,7 @@ pub fn process(
              let key = (page_idx, para_idx);
              if let Some(applied) = applied_by_id.remove(&key) {
                  out_paragraphs.push(materialize_applied_paragraph(src_para, applied));
@@ -3321,7 +3431,7 @@ index 822cc61..2eb038f 100644
                  let outcome = build_passthrough_outcome(
                      src_para.content(),
                      PassthroughReason::Failed {
-@@ -1179,13 +1931,139 @@ pub fn process(
+@@ -1179,13 +2043,139 @@ pub fn process(
          std::fs::write(&tracking_path, result_tracking.to_json()).map_err(py_error)?;
      }
      let tr_doc = document.into_translation(tr_pages);

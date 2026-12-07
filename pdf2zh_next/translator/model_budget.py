@@ -4,6 +4,7 @@ import json
 import os
 import re
 from dataclasses import dataclass
+from os.path import commonprefix
 from urllib.parse import urlsplit
 
 
@@ -61,6 +62,8 @@ def estimate_tokens(text: str) -> int:
 
 
 SINGLE_INPUT = "\n\nNow translate the following text:\n\n"
+_REPAIR_HEADER = "\n\n## Output for this repair\n"
+_REPAIR_INPUT = "\n\n## Here is the input:\n\n"
 _PLACEHOLDER_MARKUP = re.compile(r"(\{v[0-9]+\}|<style id='[0-9]+'>|</style>)")
 _UNEXPECTED_PLACEHOLDER = re.compile(r"\{\s*v\s*[0-9]+\s*\}|<\s*/?\s*style\b", re.I)
 _TEXT_UNITS = re.compile(
@@ -88,15 +91,20 @@ def protected_repair(
         return None
     prefix = prefix.rsplit("\n## Output\n", 1)[0]
     request = (
-        f"{prefix}\n\n## Output for this repair\n"
+        f"{prefix}{_REPAIR_HEADER}"
         "The numbered entries are consecutive text spans of one paragraph. "
         "A gap between IDs marks a locally preserved formula or style boundary. "
         "Use the surrounding entries as context, and keep each entry's meaning in its own output. "
         'Return a JSON array of objects with numeric "id" and translated string "output". '
         "Return each ID exactly once. Do not add formulas, tags, or Markdown."
-        "\n\n## Here is the input:\n\n"
+        + _REPAIR_INPUT
         + json.dumps(spans, ensure_ascii=False, separators=(",", ":"))
     )
+    output = _repair_output_budget(request, spans, budget)
+    return (request, output, layout) if output is not None else None
+
+
+def _repair_output_budget(request, spans, budget):
     reserve = max(
         256,
         2 * sum(estimate_tokens(row["input"]) for row in spans) + 16 * len(spans) + 64,
@@ -106,7 +114,60 @@ def protected_repair(
     )
     if available < reserve:
         return None
-    return request, min(available, reserve + reserve // 2), layout
+    return min(available, reserve + reserve // 2)
+
+
+def protected_repair_batch(prompts, budget: ModelBudget | None):
+    """Pack ready repairs, sharing instructions and preserving each paragraph's context."""
+    if budget is None or len(prompts) < 2:
+        return None
+    prefixes, spans = [], []
+    best = None
+    for paragraph, prompt in enumerate(prompts):
+        framing, _, items = prompt.rpartition(_REPAIR_INPUT)
+        prefix, _, _ = framing.rpartition(_REPAIR_HEADER)
+        prefixes.append(prefix)
+        for row in json.loads(items):
+            spans.append(
+                {
+                    "id": len(spans),
+                    "paragraph": paragraph,
+                    "span": row["id"],
+                    "input": row["input"],
+                }
+            )
+        if paragraph == 0:
+            continue
+
+        shared = commonprefix(prefixes)
+        if any(prefix != shared for prefix in prefixes):
+            shared = shared.rpartition("\n")[0]
+        contexts = {
+            index: prefix[len(shared) :].strip()
+            for index, prefix in enumerate(prefixes)
+            if prefix[len(shared) :].strip()
+        }
+        context_block = (
+            "\n\nAdditional context by paragraph number:\n"
+            + json.dumps(contexts, ensure_ascii=False, separators=(",", ":"))
+            if contexts
+            else ""
+        )
+        request = (
+            f"{shared}{context_block}{_REPAIR_HEADER}"
+            "Each paragraph contains consecutive text spans ordered by span number. "
+            "A gap marks a locally preserved formula or style boundary. Use context "
+            "from the same paragraph and keep each span's meaning in its own output. "
+            'Return a JSON array of objects with numeric "id" and translated string "output". '
+            "Return each ID exactly once. Do not add formulas, tags, or Markdown."
+            + _REPAIR_INPUT
+            + json.dumps(spans, ensure_ascii=False, separators=(",", ":"))
+        )
+        output = _repair_output_budget(request, spans, budget)
+        if output is None:
+            break
+        best = paragraph + 1, request, output
+    return best
 
 
 def restore_protected_repair(layout: list[str], rows: list[dict]) -> str:
@@ -124,6 +185,17 @@ def restore_protected_repair(layout: list[str], rows: list[dict]) -> str:
             + source[len(source.rstrip()) :]
         )
     return "".join(restored)
+
+
+def restore_protected_batch(prompt, layouts, rows):
+    expected = json.loads(prompt.rsplit(_REPAIR_INPUT, 1)[1])
+    parts = [[] for _ in layouts]
+    for item, row in zip(expected, rows, strict=True):
+        parts[item["paragraph"]].append({"id": item["span"], "output": row["output"]})
+    return [
+        restore_protected_repair(layout, result) or None
+        for layout, result in zip(layouts, parts, strict=True)
+    ]
 
 
 def split_single_prompt(prompt: str, budget: ModelBudget, *, max_input=None):
