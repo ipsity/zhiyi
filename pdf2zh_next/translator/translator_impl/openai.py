@@ -5,6 +5,7 @@ import time
 from contextvars import ContextVar
 from email.utils import parsedate_to_datetime
 from math import isfinite
+from types import SimpleNamespace
 
 import httpx
 import openai
@@ -36,6 +37,28 @@ _scheduled_request = ContextVar("scheduled_translation_request", default=False)
 _delivery = ContextVar("translation_delivery", default=False)
 _token_feedback = ContextVar("translation_token_feedback", default=(0, False))
 _RETRYABLE_STATUS_CODES = frozenset({408, 409, 425, 429})
+
+
+def _transport_error_kind(error):
+    kinds = {
+        httpx.ConnectTimeout: "connect_timeout",
+        httpx.ReadTimeout: "read_timeout",
+        httpx.WriteTimeout: "write_timeout",
+        httpx.PoolTimeout: "pool_timeout",
+        httpx.ConnectError: "connection_error",
+        httpx.ReadError: "network_read_error",
+        httpx.WriteError: "network_write_error",
+        httpx.CloseError: "connection_close_error",
+        httpx.ProxyError: "proxy_error",
+        httpx.ProtocolError: "protocol_error",
+        httpx.UnsupportedProtocol: "unsupported_protocol",
+        httpx.TooManyRedirects: "too_many_redirects",
+        httpx.DecodingError: "response_decoding_error",
+    }
+    return next(
+        (kind for cls, kind in kinds.items() if isinstance(error, cls)),
+        "transport_error",
+    )
 
 
 class TranslationHTTPClient(httpx.Client):
@@ -78,27 +101,7 @@ class TranslationHTTPClient(httpx.Client):
         try:
             response = super().send(request, **kwargs)
         except httpx.RequestError as error:
-            kind = {
-                httpx.ConnectTimeout: "connect_timeout",
-                httpx.ReadTimeout: "read_timeout",
-                httpx.WriteTimeout: "write_timeout",
-                httpx.PoolTimeout: "pool_timeout",
-                httpx.ConnectError: "connection_error",
-                httpx.ReadError: "network_read_error",
-                httpx.WriteError: "network_write_error",
-                httpx.CloseError: "connection_close_error",
-                httpx.ProxyError: "proxy_error",
-                httpx.ProtocolError: "protocol_error",
-                httpx.UnsupportedProtocol: "unsupported_protocol",
-                httpx.TooManyRedirects: "too_many_redirects",
-                httpx.DecodingError: "response_decoding_error",
-            }
-            self.admission.record_request_error(
-                next(
-                    (label for cls, label in kind.items() if isinstance(error, cls)),
-                    "transport_error",
-                )
-            )
+            self.admission.record_request_error(_transport_error_kind(error))
             raise
         # LiteLLM's API-key request ceiling is a per-minute budget, as opposed
         # to its separately reported max_parallel_requests header.
@@ -134,6 +137,32 @@ def _is_retryable(error: Exception) -> bool:
     return isinstance(error, openai.APIStatusError) and (
         error.status_code in _RETRYABLE_STATUS_CODES or 500 <= error.status_code < 600
     )
+
+
+def _stream_failure_kind(error: openai.APIError) -> str | None:
+    payload = error.body if isinstance(error.body, dict) else {"message": error.body}
+    codes = {str(payload.get(key, "")).lower() for key in ("type", "code")}
+    if codes & {"context_length_exceeded", "context_window_exceeded"}:
+        return "stream_context_limit"
+    message = str(payload.get("message", "")).lower()
+    if codes & {
+        "timeout",
+        "request_timeout",
+        "stream_timeout",
+        "gateway_timeout",
+    } or any(
+        marker in message for marker in ("timed out", "timeout", "deadline exceeded")
+    ):
+        return "stream_generation_timeout"
+    status = payload.get("status_code", payload.get("status"))
+    if codes & {
+        "server_error",
+        "internal_server_error",
+        "upstream_error",
+        "overloaded_error",
+    } or (isinstance(status, int) and 500 <= status < 600):
+        return "stream_server_error"
+    return None
 
 
 def _error_payload(response: httpx.Response) -> dict:
@@ -366,6 +395,16 @@ class OpenAITranslator(BaseTranslator):
         )
         self.extra_body = settings.translate_engine_settings._openai_extra_body
         self.model = settings.translate_engine_settings.openai_model
+        self._document_streaming = (
+            True
+            if self.model_budget is not None
+            and (
+                self.client.base_url.host == "api.openai.com"
+                or self.model == "gpt-5.6-luna"
+            )
+            else None
+        )
+        self._stream_usage = True
         suppress_thinking = (
             self.model_budget is not None
             and self.client.base_url.host == "api.llm.ustc.edu.cn"
@@ -420,6 +459,11 @@ class OpenAITranslator(BaseTranslator):
     def _record_usage(self, response) -> None:
         try:
             if hasattr(response, "usage") and response.usage:
+                reasoning = getattr(response.usage, "completion_tokens_details", None)
+                self.admission.record_api_usage(
+                    getattr(response.usage, "prompt_tokens", None),
+                    getattr(reasoning, "reasoning_tokens", None),
+                )
                 if hasattr(response.usage, "total_tokens"):
                     self.token_count.inc(response.usage.total_tokens)
                 if hasattr(response.usage, "prompt_tokens"):
@@ -696,6 +740,58 @@ class OpenAITranslator(BaseTranslator):
         if not self.ignore_cache and reply.strip():
             self.cache.set(f"document-v2:{self.document_cache_scope}\n{prompt}", reply)
 
+    def _read_document_stream(self, response, permit):
+        content_type = response.headers.get("Content-Type", "").split(";", 1)[0].lower()
+        if content_type != "text/event-stream":
+            # Some compatible gateways return a regular completion for stream=True.
+            return json.loads(
+                response.read(), object_hook=lambda row: SimpleNamespace(**row)
+            ), None
+
+        fragments = []
+        usage = None
+        finish_reason = None
+        interruption = "transient"
+        refusal = None
+        saw_choice = False
+        first = True
+        try:
+            for chunk in response.parse():
+                self.admission.raise_if_stopped()
+                self.admission.note_stream_frame(
+                    time.monotonic() - permit.started if first else None
+                )
+                first = False
+                usage = getattr(chunk, "usage", None) or usage
+                if getattr(chunk, "choices", None):
+                    choice = chunk.choices[0]
+                    saw_choice = True
+                    finish_reason = (
+                        getattr(choice, "finish_reason", None) or finish_reason
+                    )
+                    delta = getattr(choice, "delta", None)
+                    if part := getattr(delta, "content", None):
+                        fragments.append(part)
+                    refusal = getattr(delta, "refusal", None) or refusal
+        except httpx.RequestError as error:
+            self.admission.record_request_error(_transport_error_kind(error))
+        except openai.APIConnectionError as error:
+            self.admission.record_request_error(_transport_error_kind(error.__cause__))
+        except openai.APIError as error:
+            failure = _stream_failure_kind(error)
+            if failure is None:
+                raise
+            self.admission.record_request_error(failure)
+            if failure in {"stream_context_limit", "stream_generation_timeout"}:
+                interruption = "context"
+        choice = SimpleNamespace(
+            finish_reason=finish_reason,
+            message=SimpleNamespace(content="".join(fragments), refusal=refusal),
+        )
+        return SimpleNamespace(
+            choices=[choice] if saw_choice else [], usage=usage
+        ), interruption if finish_reason is None else None
+
     def document_request(
         self,
         prompt,
@@ -714,9 +810,9 @@ class OpenAITranslator(BaseTranslator):
         rate_limit_kind, retry_after = None, None
         option = self._output_option
         options = self.options.copy()
-        if self.enable_json_mode and (
-            batch or repair_layout is not None or repair_layouts is not None
-        ):
+        structured = batch or repair_layout is not None or repair_layouts is not None
+        streaming = structured and self._document_streaming is True
+        if self.enable_json_mode and structured:
             options["response_format"] = {"type": "json_object"}
         if output and option:
             options[option] = output
@@ -726,28 +822,51 @@ class OpenAITranslator(BaseTranslator):
                 self.admission.record_batch_request(source_tokens)
             else:
                 self.admission.count_fallback()
-            response = self.client.chat.completions.with_raw_response.create(
-                model=self.model,
-                messages=[{"role": "user", "content": prompt}],
-                **options,
-            )
-            status, headers = response.status_code, response.headers
-            completion = response.parse()
+            interruption = None
+            messages = [{"role": "user", "content": prompt}]
+            if streaming:
+                if self._stream_usage:
+                    options["stream_options"] = {"include_usage": True}
+                with self.client.chat.completions.with_streaming_response.create(
+                    model=self.model, messages=messages, stream=True, **options
+                ) as response:
+                    status, headers = response.status_code, response.headers
+                    completion, interruption = self._read_document_stream(
+                        response, permit
+                    )
+            else:
+                response = self.client.chat.completions.with_raw_response.create(
+                    model=self.model, messages=messages, **options
+                )
+                status, headers = response.status_code, response.headers
+                completion = response.parse()
+            if interruption is not None:
+                status = None
             self._record_usage(completion)
-            choice = completion.choices[0] if completion.choices else None
+            choices = getattr(completion, "choices", None)
+            choice = choices[0] if choices else None
             text = self._remove_cot_content(
-                (choice.message.content or "").strip() if choice else ""
+                (getattr(choice.message, "content", None) or "").strip()
+                if choice
+                else ""
             ).strip()
-            self._record_output_issue(choice, text)
-            truncated = choice is not None and choice.finish_reason == "length"
+            if interruption is None:
+                self._record_output_issue(choice, text)
+            truncated = interruption is not None or (
+                choice is not None and choice.finish_reason == "length"
+            )
             if truncated:
                 self.admission.count_truncation(batch=batch)
-            tokens, estimate = _completion_tokens(completion.usage, text)
+            tokens, estimate = _completion_tokens(
+                getattr(completion, "usage", None), text
+            )
             if batch:
                 self.admission.record_batch_reply_diagnostics(
                     batch_reply_diagnostics(prompt, text)
                 )
                 text = batch_reply(prompt, text)
+                if interruption and not any(row["output"] for row in json.loads(text)):
+                    return interruption, "", None, False, 0, False
             elif repair_layouts is not None:
                 self.admission.record_batch_reply_diagnostics(
                     batch_reply_diagnostics(prompt, text)
@@ -757,6 +876,8 @@ class OpenAITranslator(BaseTranslator):
                 )
                 if any(item is None for item in restored):
                     self.admission.record_request_error("invalid_protected_repair")
+                if interruption and not any(restored):
+                    return interruption, "", None, False, 0, False
                 text = json.dumps(restored, ensure_ascii=False)
             elif repair_layout is not None:
                 text = restore_protected_repair(
@@ -764,6 +885,8 @@ class OpenAITranslator(BaseTranslator):
                 )
                 if not text:
                     self.admission.record_request_error("invalid_protected_repair")
+                    if interruption:
+                        return "transient", "", None, False, 0, False
                 # Completeness is determined by the expected IDs, including on length responses.
                 truncated = False
             elif text and SINGLE_INPUT in prompt:
@@ -773,7 +896,13 @@ class OpenAITranslator(BaseTranslator):
                     + text
                     + source[len(source.rstrip()) :]
                 )
+            if interruption is not None:
+                self.admission.count_stream_recovery()
             return "ok", text, None, truncated, tokens, estimate
+        except httpx.RequestError as error:
+            self.admission.record_request_error(_transport_error_kind(error))
+            status = None
+            return "transient", "", None, False, 0, False
         except (openai.APIResponseValidationError, json.JSONDecodeError):
             self.admission.record_request_error("invalid_api_response")
             raise
@@ -785,6 +914,16 @@ class OpenAITranslator(BaseTranslator):
                 self.admission.stop(reason)
                 raise RuntimeError(reason) from None
             if isinstance(error, openai.BadRequestError):
+                if "stream_options" in options and rejected_option(
+                    error, "stream_options"
+                ):
+                    self._stream_usage = False
+                    self.admission.record_request_error("unsupported_stream_usage")
+                    return "option", "", None, False, 0, False
+                if streaming and rejected_option(error, "stream"):
+                    self._document_streaming = False
+                    self.admission.record_request_error("unsupported_streaming")
+                    return "option", "", None, False, 0, False
                 if output and option and rejected_option(error, option):
                     self.admission.record_request_error("unsupported_output_limit")
                     if self._output_option == option:
@@ -804,6 +943,15 @@ class OpenAITranslator(BaseTranslator):
                 }:
                     return "context", "", None, False, 0, False
             if _is_retryable(error):
+                if (
+                    structured
+                    and self._document_streaming is None
+                    and isinstance(
+                        error.__cause__,
+                        (httpx.ReadError, httpx.ReadTimeout, httpx.RemoteProtocolError),
+                    )
+                ):
+                    self._document_streaming = True
                 retry_after = _retry_after(headers) if headers is not None else None
                 rate_limit_kind = _published_rate_limit(response)
                 return (

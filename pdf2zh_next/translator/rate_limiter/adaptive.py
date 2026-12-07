@@ -55,6 +55,8 @@ class AdaptiveLimiter:
         self._first_request = None
         self._last_completion = None
         self._latencies = deque(maxlen=128)
+        self._first_stream_frame = deque(maxlen=128)
+        self._stream_recoveries = 0
         self._limit_changes = deque(maxlen=128)
         self._attempts = self._failures_total = self._peak = self._peak_waiting = 0
         self._rate_limits = self._retries = self._fallbacks = 0
@@ -71,6 +73,8 @@ class AdaptiveLimiter:
         self._http_error_statuses: Counter[int] = Counter()
         self._last_request_error = None
         self._tokens = self._estimated_tokens = 0
+        self._api_prompt_tokens = self._api_reasoning_tokens = 0
+        self._prompt_usage_responses = self._reasoning_usage_responses = 0
         self._accepted_tokens = 0
         self._source_tokens = 0
         self._effective_requests = 0
@@ -202,6 +206,25 @@ class AdaptiveLimiter:
             self._batch_requests += 1
             self._batch_input_tokens += tokens
 
+    def record_api_usage(self, prompt_tokens, reasoning_tokens) -> None:
+        with self._condition:
+            if type(prompt_tokens) is int and prompt_tokens >= 0:
+                self._api_prompt_tokens += prompt_tokens
+                self._prompt_usage_responses += 1
+            if type(reasoning_tokens) is int and reasoning_tokens >= 0:
+                self._api_reasoning_tokens += reasoning_tokens
+                self._reasoning_usage_responses += 1
+
+    def note_stream_frame(self, first_frame_seconds: float | None) -> None:
+        with self._condition:
+            self._last_response = time.monotonic()
+            if first_frame_seconds is not None:
+                self._first_stream_frame.append(first_frame_seconds)
+
+    def count_stream_recovery(self) -> None:
+        with self._condition:
+            self._stream_recoveries += 1
+
     def snapshot(self):
         with self._condition:
             now = time.monotonic()
@@ -278,6 +301,22 @@ class AdaptiveLimiter:
                 "truncated_responses": self._truncated,
                 "truncated_batches": self._batch_truncated,
                 "completion_tokens": self._tokens,
+                "api_usage": {
+                    "prompt_tokens": self._api_prompt_tokens
+                    if self._prompt_usage_responses
+                    else None,
+                    "reasoning_tokens": self._api_reasoning_tokens
+                    if self._reasoning_usage_responses
+                    else None,
+                    "responses_with_prompt_usage": self._prompt_usage_responses,
+                    "responses_with_reasoning_usage": self._reasoning_usage_responses,
+                },
+                "stream_first_frame_p50_ms": round(
+                    1000 * median(self._first_stream_frame)
+                )
+                if self._first_stream_frame
+                else None,
+                "stream_partial_recoveries": self._stream_recoveries,
                 "accepted_completion_tokens": self._accepted_tokens,
                 "accepted_source_tokens": self._source_tokens,
                 "effective_requests": self._effective_requests,

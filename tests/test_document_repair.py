@@ -66,6 +66,118 @@ def test_truncated_batch_keeps_only_complete_rows():
     ]
 
 
+@pytest.mark.parametrize("complete_item", [True, False])
+@pytest.mark.parametrize("failure", ["socket", "generation_timeout"])
+def test_document_stream_recovers_only_complete_items_after_disconnect(
+    monkeypatch, complete_item, failure
+):
+    translator = _make_translator()
+    translator._document_streaming = True
+
+    class InterruptedStream(httpx.SyncByteStream):
+        def __iter__(self):
+            item = '{"id":0,"output":"有效译文"},' if complete_item else ""
+            frame = {
+                "choices": [{"delta": {"content": f'[{item}{{"id":1,"output":"未完'}}],
+            }
+            yield f"data: {json.dumps(frame)}\n\n".encode()
+            if failure == "socket":
+                raise httpx.ReadError("socket closed mid-response")
+            payload = {
+                "error": {"type": "gateway_timeout", "message": "Generation timed out"}
+            }
+            yield f"data: {json.dumps(payload)}\n\n".encode()
+
+    def send(_client, request, **kwargs):
+        assert kwargs["stream"] and json.loads(request.content)["stream"] is True
+        return httpx.Response(
+            200,
+            request=request,
+            headers={"Content-Type": "text/event-stream"},
+            stream=InterruptedStream(),
+        )
+
+    monkeypatch.setattr(httpx.Client, "send", send)
+    permit, _ = translator.admission.try_start()
+    with translator.client:
+        status, text, _, truncated, _, _ = translator.document_request(
+            batch(2), 12, 512, True, permit
+        )
+    stats = translator.admission.snapshot()
+    assert stats["failed_attempts"] == 1
+    error_kind = (
+        "network_read_error" if failure == "socket" else "stream_generation_timeout"
+    )
+    assert stats["request_errors"][error_kind] == 1
+    assert stats["stream_first_frame_p50_ms"] is not None
+    if complete_item:
+        assert status == "ok" and truncated
+        assert [row["output"] for row in json.loads(text)] == ["有效译文", None]
+        assert stats["stream_partial_recoveries"] == 1
+    else:
+        assert status == ("transient" if failure == "socket" else "context")
+        assert not text
+        assert stats["stream_partial_recoveries"] == 0
+
+
+def test_document_stream_retries_rejected_usage_option_and_accepts_json(monkeypatch):
+    translator = _make_translator()
+    translator._document_streaming = True
+    requests = []
+
+    def send(_client, request, **_):
+        body = json.loads(request.content)
+        requests.append(body)
+        if "stream_options" in body:
+            return httpx.Response(
+                400,
+                request=request,
+                json={
+                    "error": {
+                        "message": "stream_options not supported",
+                        "param": "stream_options",
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": '[{"id":0,"output":"译文"}]'},
+                    }
+                ],
+                "usage": {
+                    "total_tokens": 22,
+                    "prompt_tokens": 15,
+                    "completion_tokens": 7,
+                    "completion_tokens_details": {"reasoning_tokens": 0},
+                },
+            },
+        )
+
+    monkeypatch.setattr(httpx.Client, "send", send)
+    with translator.client:
+        first, _ = translator.admission.try_start()
+        assert translator.document_request(batch(1), 5, 512, True, first)[0] == "option"
+        second, _ = translator.admission.try_start()
+        status, text, _, truncated, _, _ = translator.document_request(
+            batch(1), 5, 512, True, second
+        )
+    assert status == "ok" and not truncated
+    assert json.loads(text)[0]["output"] == "译文"
+    assert all(request["stream"] for request in requests)
+    assert "stream_options" not in requests[-1]
+    assert translator.admission.snapshot()["api_usage"] == {
+        "prompt_tokens": 15,
+        "reasoning_tokens": 0,
+        "responses_with_prompt_usage": 1,
+        "responses_with_reasoning_usage": 1,
+    }
+
+
 def test_protected_batch_keeps_context_and_layout_per_paragraph():
     budget = ModelBudget(4096, 3072, "conservative")
     first, second = [
