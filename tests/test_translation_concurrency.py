@@ -30,11 +30,11 @@ def test_old_native_scheduler_is_rejected_before_creating_translator(
         translate_engine_settings=OpenAISettings(openai_api_key="test")
     )
     settings._paragraph_report = tmp_path / "translation-tracking.json"
-    monkeypatch.setattr(_rust_il, "ZHIYI_PAGE_BATCHING", 13, raising=False)
+    monkeypatch.setattr(_rust_il, "ZHIYI_PAGE_BATCHING", 14, raising=False)
     create_translator = Mock()
     monkeypatch.setattr("pdf2zh_next.high_level.get_translator", create_translator)
 
-    with pytest.raises(RuntimeError, match="需要调度接口 14，当前为 13"):
+    with pytest.raises(RuntimeError, match="需要调度接口 15，当前为 14"):
         create_babeldoc_config(settings, tmp_path / "sample.pdf")
     create_translator.assert_not_called()
 
@@ -225,7 +225,7 @@ def _manual_clock(monkeypatch):
     clock = SimpleNamespace(now=0.0)
     monkeypatch.setattr(
         "pdf2zh_next.translator.rate_limiter.adaptive.time",
-        SimpleNamespace(monotonic=lambda: clock.now),
+        SimpleNamespace(monotonic=lambda: clock.now, time=lambda: clock.now),
     )
     return clock
 
@@ -249,7 +249,8 @@ def test_probe_increases_one_step_after_success_window():
     assert limiter.limit == 32
 
 
-def test_429_rolls_back_to_last_good_limit_and_stops_probing():
+def test_429_rolls_back_then_probes_and_recovers(monkeypatch):
+    clock = _manual_clock(monkeypatch)
     limiter = AdaptiveLimiter(maximum=16)
     limiter.dispatch_state(20, 0)
 
@@ -261,20 +262,65 @@ def test_429_rolls_back_to_last_good_limit_and_stops_probing():
 
     # A 429 at 9 restores the last fully successful level: 8.
     wave = [limiter.acquire() for _ in range(9)]
-    limiter.release(wave[0], status=429)
+    limiter.release(wave[0], status=429, retry_after=5.0)
     assert limiter.limit == 8
     for permit in wave[1:]:
         limiter.release(permit, status=200)
 
-    # Successful traffic after rollback must not probe 9 again.
-    for _ in range(100):
-        limiter.release(limiter.acquire(), status=200)
-    assert limiter.limit == 8
+    assert limiter.try_start() == (None, 5.0)
+    clock.now = 5.0
+    probe, _ = limiter.try_start()
+    assert probe is not None
+    assert limiter.try_start() == (None, float("inf"))
+    limiter.release(probe, status=200)
     assert limiter.snapshot()["limit_changes"][-1] == {
         "from": 9,
         "to": 8,
-        "reason": "provider concurrency limit reached (HTTP 429)",
+        "reason": "API throttled (HTTP 429)",
     }
+    for _ in range(7):
+        limiter.release(limiter.acquire(), status=200)
+    assert limiter.limit == 9
+
+
+def test_admission_enforces_a_rate_reported_by_the_gateway(monkeypatch):
+    clock = _manual_clock(monkeypatch)
+    limiter = AdaptiveLimiter()
+
+    def send(_client, request, **_kwargs):
+        return httpx.Response(
+            200,
+            request=request,
+            headers={"x-ratelimit-api_key-limit-requests": "2"},
+        )
+
+    monkeypatch.setattr(httpx.Client, "send", send)
+    with TranslationHTTPClient(limiter) as client:
+        client.get("https://test.invalid")
+        clock.now = 30
+        client.get("https://test.invalid")
+        assert limiter.try_start() == (None, 30)
+        clock.now = 60
+        permit, delay = limiter.try_start()
+        assert permit is not None and delay == 0
+        limiter.release(permit, status=200)
+        assert limiter.try_start() == (None, 30)
+    assert limiter.snapshot()["requests_per_minute"] == 2
+
+
+def test_request_limit_pauses_admission_without_reducing_concurrency(monkeypatch):
+    clock = _manual_clock(monkeypatch)
+    gate = AdaptiveLimiter()
+    permit, _ = gate.try_start()
+    gate.release(
+        permit, status=429, rate_limit_kind="request_rate_limit", retry_after=60
+    )
+    assert gate.limit == 4
+    assert gate.try_start() == (None, 60)
+    clock.now = 60
+    probe, _ = gate.try_start()
+    gate.release(probe, status=429, rate_limit_kind="request_rate_limit")
+    assert gate.try_start() == (None, 2)
 
 
 def test_legacy_qps_does_not_change_capacity_and_same_target_shares_gate(monkeypatch):
@@ -310,7 +356,7 @@ def test_legacy_qps_does_not_change_capacity_and_same_target_shares_gate(monkeyp
         check.assert_called_once()
 
 
-def test_rate_limit_rollback_does_not_pause_other_senders(monkeypatch):
+def test_rate_limit_pause_is_shared_by_other_senders(monkeypatch):
     barrier = Barrier(4)
     lock = Lock()
     rejected = []
@@ -345,9 +391,9 @@ def test_rate_limit_rollback_does_not_pause_other_senders(monkeypatch):
 
     with translator.client, ThreadPoolExecutor(8) as pool:
         assert list(pool.map(translate, range(16))) == ["译文"] * 16
-        assert translator.client._client.admission.limit == 3
+        assert translator.admission.snapshot()["limit_changes"][0]["to"] == 3
     assert len(started) == 20
-    assert started[4] < max(rejected) + 0.34
+    assert started[4] >= max(rejected) + 0.34
 
 
 def test_cancel_unblocks_admission_and_retry_waits():
@@ -458,8 +504,7 @@ def test_transient_error_retries_until_success_after_more_than_three_attempts(
     assert stats["retries"] == 4
 
 
-@pytest.mark.parametrize("status", [429, 503])
-def test_local_retry_does_not_hold_the_http_slot_or_stop_dispatch(monkeypatch, status):
+def test_local_retry_does_not_hold_the_http_slot_or_stop_dispatch(monkeypatch):
     translator = _make_translator(adaptive=True)
     gate = translator.admission
     retry_waiting, release = Event(), Event()
@@ -475,7 +520,7 @@ def test_local_retry_does_not_hold_the_http_slot_or_stop_dispatch(monkeypatch, s
         if b"will-retry" in body and b"will-retry" not in seen:
             seen.add(b"will-retry")
             return httpx.Response(
-                status, request=request, json={"error": {"message": "busy"}}
+                503, request=request, json={"error": {"message": "busy"}}
             )
         return httpx.Response(
             200, request=request, json={"choices": [{"message": {"content": "译文"}}]}

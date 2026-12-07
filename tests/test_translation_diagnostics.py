@@ -71,6 +71,13 @@ def test_paragraph_diagnostics_distinguish_quality_and_placeholder_failures(tmp_
     [
         (429, {"code": "insufficient_quota"}, "quota_exhausted"),
         (429, {"message": "Requests per minute"}, "request_rate_limit"),
+        (
+            429,
+            {
+                "message": "Rate limit exceeded. Limit type: requests. Current limit: 20, Remaining: 0."
+            },
+            "request_rate_limit",
+        ),
         (429, {"type": "tokens_per_minute"}, "token_rate_limit"),
         (429, {"code": "concurrency_limit_exceeded"}, "concurrency_limit"),
         (429, {"code": "rate_limit_exceeded"}, "rate_limit_unspecified"),

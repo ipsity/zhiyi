@@ -990,14 +990,14 @@ index 4eedfbb..76482c7 100644
                  .map_err(|e| BridgeError::new_err(e.to_string()))
                  .and_then(|runtime| call(&runtime, &progress));
 diff --git a/rust/py_bridge/src/lib.rs b/rust/py_bridge/src/lib.rs
-index 8980450..2c1a30b 100644
+index 8980450..3db079a 100644
 --- a/rust/py_bridge/src/lib.rs
 +++ b/rust/py_bridge/src/lib.rs
 @@ -22,6 +22,7 @@ pub mod writer;
  
  #[pymodule]
  fn _rust_il(module: &Bound<'_, PyModule>) -> PyResult<()> {
-+    module.add("ZHIYI_PAGE_BATCHING", 14)?;
++    module.add("ZHIYI_PAGE_BATCHING", 15)?;
      module.add(
          "ParserResourceLimitError",
          module
@@ -1145,7 +1145,7 @@ index a9b948e..d6a80e4 100644
  }
  
 diff --git a/rust/py_bridge/src/translation/llm_only.rs b/rust/py_bridge/src/translation/llm_only.rs
-index 822cc61..95896eb 100644
+index 822cc61..4aee058 100644
 --- a/rust/py_bridge/src/translation/llm_only.rs
 +++ b/rust/py_bridge/src/translation/llm_only.rs
 @@ -1,10 +1,11 @@
@@ -2034,7 +2034,7 @@ index 822cc61..95896eb 100644
              let progress = progress_run
                  .start(
                      monitor,
-@@ -596,461 +943,792 @@ pub fn process(
+@@ -596,461 +943,798 @@ pub fn process(
                      Duration::from_millis(30),
                  )
                  .map_err(ProgressError::into_python)?;
@@ -2588,9 +2588,11 @@ index 822cc61..95896eb 100644
 +                                }
 +                                let available_at = Instant::now()
 +                                    + Duration::from_secs_f64(delay.clamp(0.001, 86400.0));
-+                                deadline = Some(deadline.map_or(available_at, |at| at.min(available_at)));
-+                                queue.push_back(task);
-+                                continue;
++                                // All requests share this deadline, so other queued tasks
++                                // cannot be admitted before it either.
++                                deadline = Some(available_at);
++                                queue.push_front(task);
++                                break;
 +                            };
 +                            (Some(permit), output)
 +                        } else {
@@ -2700,15 +2702,19 @@ index 822cc61..95896eb 100644
 +                        (status, text, retry_after, truncated, completion, estimated),
 +                    ) = joined.map_err(py_error)??;
 +                    let exhausted = SingleFailure::retry_kind(&status);
-+                    if let Some(_failure) =
++                    if let Some(failure) =
 +                        exhausted.filter(|failure| should_retry(*failure, task.attempts))
 +                    {
-+                        let delay = retry_delay(
-+                            task.attempts,
-+                            task.request_id.unwrap_or_default(),
-+                            retry_after,
-+                        );
-+                        // Retry deadlines belong to queued tasks, not workers.
++                        let delay = if failure == SingleFailure::Throttled && gate.is_some() {
++                            // HTTP 429 is held once for the entire queue by admission.
++                            0.0
++                        } else {
++                            retry_delay(
++                                task.attempts,
++                                task.request_id.unwrap_or_default(),
++                                retry_after,
++                            )
++                        };
 +                        if let Some(gate) = gate {
 +                            Python::attach(|py| {
 +                                gate.bind(py)
@@ -3241,7 +3247,7 @@ index 822cc61..95896eb 100644
      }
  
      let sf_pages = std::mem::take(document.pages_mut());
-@@ -1063,7 +1741,7 @@ pub fn process(
+@@ -1063,7 +1747,7 @@ pub fn process(
              let key = (page_idx, para_idx);
              if let Some(applied) = applied_by_id.remove(&key) {
                  out_paragraphs.push(materialize_applied_paragraph(src_para, applied));
@@ -3250,7 +3256,7 @@ index 822cc61..95896eb 100644
                  let outcome = build_passthrough_outcome(
                      src_para.content(),
                      PassthroughReason::Failed {
-@@ -1179,13 +1857,139 @@ pub fn process(
+@@ -1179,13 +1863,139 @@ pub fn process(
          std::fs::write(&tracking_path, result_tracking.to_json()).map_err(py_error)?;
      }
      let tr_doc = document.into_translation(tr_pages);

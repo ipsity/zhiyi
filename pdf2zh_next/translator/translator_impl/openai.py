@@ -66,6 +66,8 @@ class TranslationHTTPClient(httpx.Client):
                 admission,
                 status=status,
                 track_result=deferred,
+                rate_limit_kind=_published_rate_limit(response),
+                retry_after=_retry_after(response.headers) if status == 429 else None,
             )
             if deferred:
                 _delivery.set(sample)
@@ -96,9 +98,19 @@ class TranslationHTTPClient(httpx.Client):
                 )
             )
             raise
+        # LiteLLM's API-key request ceiling is a per-minute budget, as opposed
+        # to its separately reported max_parallel_requests header.
+        value = response.headers.get("x-ratelimit-api_key-limit-requests", "")
+        if value.isascii() and value.isdecimal() and len(value) <= 10:
+            limit = int(value)
+            if limit > 0:
+                self.admission.observe_request_limit(limit)
         if response.status_code >= 400:
+            kind = _http_error_kind(response)
+            if response.status_code == 429:
+                response.extensions["zhiyi_rate_limit_kind"] = kind
             self.admission.record_request_error(
-                _http_error_kind(response),
+                kind,
                 status=response.status_code,
                 retry_after=_retry_after(response.headers),
             )
@@ -148,6 +160,13 @@ def _http_error_kind(response: httpx.Response) -> str:
                 if codes & recognized:
                     return kind
             message = str(error.get("message", "")).lower()
+            limit_type = message.partition("limit type: ")[2].partition(".")[0].strip()
+            if limit_type in {"requests", "tokens", "max_parallel_requests"}:
+                return {
+                    "requests": "request_rate_limit",
+                    "tokens": "token_rate_limit",
+                    "max_parallel_requests": "concurrency_limit",
+                }[limit_type]
             matches = [
                 kind
                 for marker, kind in (
@@ -183,6 +202,14 @@ def _http_error_kind(response: httpx.Response) -> str:
         422: "unprocessable_request",
         425: "request_too_early",
     }.get(status, "server_error" if status >= 500 else "other_http_error")
+
+
+def _published_rate_limit(response: httpx.Response | None) -> str | None:
+    if response is not None and response.status_code == 429:
+        return response.extensions.get("zhiyi_rate_limit_kind") or _http_error_kind(
+            response
+        )
+    return None
 
 
 def _terminal_response(response: httpx.Response) -> str | None:
@@ -530,6 +557,9 @@ class OpenAITranslator(BaseTranslator):
                 if not _is_retryable(error):
                     raise
                 self.admission.count_retry()
+                if isinstance(error, openai.RateLimitError):
+                    # The next HTTP attempt will re-enter shared admission.
+                    continue
                 headers = getattr(getattr(error, "response", None), "headers", None)
                 retry_after = _retry_after(headers) if headers is not None else None
                 base = min(60, 1 << min(attempt, 6))
@@ -664,6 +694,7 @@ class OpenAITranslator(BaseTranslator):
         native = _scheduled_request.set(True)
         batch_tokens = _batch_input_tokens.set(source_tokens if batch else None)
         status, headers = None, None
+        rate_limit_kind, retry_after = None, None
         option = self._output_option
         options = self.options.copy()
         if self.enable_json_mode and (batch or repair_layout is not None):
@@ -745,6 +776,7 @@ class OpenAITranslator(BaseTranslator):
                     return "context", "", None, False, 0, False
             if _is_retryable(error):
                 retry_after = _retry_after(headers) if headers is not None else None
+                rate_limit_kind = _published_rate_limit(response)
                 return (
                     "throttle" if status == 429 else "transient",
                     "",
@@ -759,6 +791,8 @@ class OpenAITranslator(BaseTranslator):
                 permit,
                 status=status,
                 track_result=True,
+                rate_limit_kind=rate_limit_kind,
+                retry_after=retry_after,
             )
             if not batch:
                 self.admission.record_fallback_time(time.monotonic() - permit.started)

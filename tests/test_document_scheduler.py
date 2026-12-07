@@ -234,8 +234,8 @@ def test_document_queue_repairs_and_resumes_actual_pdf(tmp_path, monkeypatch):
         assert metrics["http_error_statuses"] == {429: 1, 503: 1}
         assert metrics["response_errors"]["truncated_response"] >= 1
         assert metrics["retries"] == 5
-        assert metrics["peak_in_flight"] == 4
-        assert metrics["limit"] == 3
+        assert metrics["peak_in_flight"] >= 4
+        assert metrics["limit_changes"][0]["to"] == 3
         assert metrics["http_admission_wait_seconds"] == 0
         assert metrics["truncated_batches"] == 1
         assert metrics["batch_feedback"]["combined_repairs"] == 1
@@ -283,7 +283,7 @@ def test_document_queue_repairs_and_resumes_actual_pdf(tmp_path, monkeypatch):
         after_cooldown = [
             at for _, kind, _, at in starts if kind != "probe" and at > limited[1]
         ]
-        assert min(after_cooldown) - limited[1] < 0.58
+        assert min(after_cooldown) - limited[1] >= 0.58
 
         def batch_inputs(prompt):
             return {
@@ -306,9 +306,9 @@ def test_document_queue_repairs_and_resumes_actual_pdf(tmp_path, monkeypatch):
         ]
         assert retries and min(retries) - limited[1] >= 0.58
         assert any(
-            at < unavailable[1] + 1 and prompt != indexed[unavailable[0]][1]
+            at > unavailable[1] and prompt != indexed[unavailable[0]][1]
             for _, kind, prompt, at in starts
-            if kind == "batch" and at > unavailable[1]
+            if kind == "batch"
         )
         original_count = len(starts)
         resumed = asyncio.run(run(api, "resumed"))

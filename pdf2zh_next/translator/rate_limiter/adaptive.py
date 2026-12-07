@@ -43,7 +43,10 @@ class AdaptiveLimiter:
         self._dispatch_wait = self._admission_wait = self._network_time = 0.0
         self._batch_requests = self._batch_input_tokens = 0
         self._stable_limit = None
-        self._limit_found = False
+        self._paused_until = 0.0
+        self._probe_required = False
+        self._requests_per_minute = None
+        self._request_starts = deque()
         self._generation = 0
         self._busy_since = None
         self._last_response = None
@@ -57,7 +60,6 @@ class AdaptiveLimiter:
         self._rate_limits = self._retries = self._fallbacks = 0
         self._truncated = 0
         self._batch_truncated = 0
-        self._request_rate_limits = self._shared_rate_limits = 0
         self._batch_json_parse_errors = 0
         self._batch_partial_json_recoveries = 0
         self._batch_missing_items = 0
@@ -178,7 +180,22 @@ class AdaptiveLimiter:
             return self._begin(now, now), 0.0
 
     def _ready_at(self, now: float):
-        return float("inf") if self._active >= self.limit else now
+        if self._active >= self.limit or (self._probe_required and self._active):
+            return float("inf")
+        while self._request_starts and self._request_starts[0] <= now - 60:
+            self._request_starts.popleft()
+        ready = max(now, self._paused_until)
+        if (
+            self._requests_per_minute
+            and len(self._request_starts) >= self._requests_per_minute
+        ):
+            ready = max(ready, self._request_starts[-self._requests_per_minute] + 60)
+        return ready
+
+    def observe_request_limit(self, limit: int) -> None:
+        with self._condition:
+            self._requests_per_minute = limit
+            self._condition.notify_all()
 
     def record_batch_request(self, tokens: int) -> None:
         with self._condition:
@@ -228,6 +245,10 @@ class AdaptiveLimiter:
                 else None,
                 "failed_attempts": self._failures_total,
                 "http_429": self._rate_limits,
+                "requests_per_minute": self._requests_per_minute,
+                "cooldown_remaining_seconds": round(
+                    max(0.0, self._paused_until - now), 3
+                ),
                 "request_errors": dict(self._request_errors),
                 "http_error_statuses": dict(self._http_error_statuses),
                 "last_request_error": self._last_request_error,
@@ -303,6 +324,7 @@ class AdaptiveLimiter:
             self._busy_since = now
         self._active += 1
         self._attempts += 1
+        self._request_starts.append(now)
         if self._first_request is None:
             self._first_request = now
         self._peak = max(self._peak, self._active)
@@ -315,6 +337,8 @@ class AdaptiveLimiter:
         *,
         status: int | None,
         track_result: bool = False,
+        rate_limit_kind: str | None = None,
+        retry_after: float | None = None,
     ):
         with self._condition:
             self._active -= 1
@@ -338,17 +362,20 @@ class AdaptiveLimiter:
             if status == 429:
                 self._rate_limits += 1
                 if not self._stopped.is_set():
-                    self._on_rate_limit(admission)
-            elif successful and not track_result:
-                self._on_success(admission)
+                    self._on_rate_limit(admission, now, rate_limit_kind, retry_after)
+            elif successful:
+                if admission.generation == self._generation:
+                    self._probe_required = False
+                    self._consecutive_429 = 0
+                if not track_result:
+                    self._on_success(admission)
             self._condition.notify_all()
             return admission if successful and track_result else None
 
     def _on_success(self, admission: Admission) -> None:
         if admission.generation != self._generation or self._stopped.is_set():
             return
-        self._consecutive_429 = 0
-        if self._fixed or self._limit_found or self.limit >= self._maximum:
+        if self._fixed or self.limit >= self._maximum:
             return
         self._successes = min(self.limit, self._successes + 1)
         if (self._waiting or self._dispatch_waiting) and self._successes >= self.limit:
@@ -356,26 +383,34 @@ class AdaptiveLimiter:
             self._successes = 0
             self._set_limit(self.limit + 1, "successful concurrency probe")
 
-    def _on_rate_limit(self, admission: Admission) -> None:
-        # One 429 ends probing. Late responses from the same wave cannot undo it.
-        if (
-            admission.generation != self._generation
-            or self._stopped.is_set()
-            or self._fixed
-            or self._limit_found
-        ):
+    def _on_rate_limit(
+        self,
+        admission: Admission,
+        now: float,
+        kind: str | None,
+        retry_after: float | None,
+    ) -> None:
+        if retry_after is not None:
+            self._paused_until = max(self._paused_until, now + retry_after)
+            self._probe_required = True
+        if admission.generation != self._generation:
             return
         self._generation += 1
         self._successes = 0
         self._consecutive_429 += 1
+        self._probe_required = True
+        if not retry_after and kind != "concurrency_limit":
+            cooldown = min(60, 1 << min(self._consecutive_429 - 1, 6))
+            self._paused_until = max(self._paused_until, now + cooldown)
+        if self._fixed or kind in {"request_rate_limit", "token_rate_limit"}:
+            return
         target = (
             self._stable_limit
             if self._stable_limit is not None
-            else max(1, self.limit - 1)
+            else max(1, min(self.limit - 1, ceil(self.limit * 0.7)))
         )
         self._stable_limit = None
-        self._limit_found = True
-        self._set_limit(target, "provider concurrency limit reached (HTTP 429)")
+        self._set_limit(target, "API throttled (HTTP 429)")
 
     def record_result(
         self,
